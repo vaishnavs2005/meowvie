@@ -11,6 +11,7 @@ function formatTimecode(seconds) {
 
 export default function FullscreenChatOverlay({
   isFullscreen,
+  showChatButton = true,
   messages = [],
   currentUser,
   currentVideoTime = 0,
@@ -512,22 +513,24 @@ export default function FullscreenChatOverlay({
         </div>
       )}
 
-      {/* Floating Chat Logo Button - ALWAYS STAYS VISIBLE IN CORNER */}
-      <button
-        ref={chatBtnRef}
-        type="button"
-        className={`fullscreen-chat-btn ${isOpen ? 'active' : ''}`}
-        onClick={toggleChat}
-        title={isOpen ? "Close Party Chat (Shift / Esc)" : "Open Party Chat (Shift)"}
-        aria-label="Toggle Party Chat"
-      >
-        {isOpen ? <X size={22} /> : <MessageSquare size={22} />}
-        {!isOpen && unreadCount > 0 && (
-          <span className="fs-chat-unread-badge">
-            {unreadCount > 9 ? '9+' : unreadCount}
-          </span>
-        )}
-      </button>
+      {/* Floating Chat Logo Button */}
+      {showChatButton && (
+        <button
+          ref={chatBtnRef}
+          type="button"
+          className={`fullscreen-chat-btn ${isOpen ? 'active' : ''}`}
+          onClick={toggleChat}
+          title={isOpen ? "Close Party Chat (Shift / Esc)" : "Open Party Chat (Shift)"}
+          aria-label="Toggle Party Chat"
+        >
+          {isOpen ? <X size={22} /> : <MessageSquare size={22} />}
+          {!isOpen && unreadCount > 0 && (
+            <span className="fs-chat-unread-badge">
+              {unreadCount > 9 ? '9+' : unreadCount}
+            </span>
+          )}
+        </button>
+      )}
     </div>
   );
 }

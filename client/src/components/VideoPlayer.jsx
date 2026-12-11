@@ -11,22 +11,32 @@ import {
   Minimize,
   Upload,
   Film,
-  Sparkles,
   Sun,
   Lock,
-  Shield,
   Crown,
   AlertTriangle,
   Headphones,
-  Check,
-  Radio,
-  Sliders
+  Subtitles,
+  Cpu,
+  Loader2,
+  Sparkles,
+  MessageSquare,
+  MessageSquareOff,
 } from 'lucide-react';
 import FloatingReactions from './FloatingReactions';
 import FullscreenChatOverlay from './FullscreenChatOverlay';
 import ProjectorStartupOverlay from './ProjectorStartupOverlay';
+import VlcSubtitleOverlay, { DEFAULT_SUBTITLE_STYLE } from './VlcSubtitleOverlay';
+import { VlcAudioMenu, VlcSubtitleMenu } from './VlcTrackMenu';
 import { generateSampleMovieBlob } from '../services/sampleVideoGenerator';
-import { parseMkvMetadata } from '../services/mkvParser';
+import { demuxMkvHeader, extractMkvSubtitleTrack } from '../vlc/vlcMkvDemuxer';
+import { parseVlcSubtitles } from '../vlc/vlcSubtitleParser';
+import { vlcWasmCore } from '../vlc/vlcWasmCore';
+import { VlcAudioEngine } from '../vlc/vlcAudioEngine';
+import { VlcMseVideoEngine } from '../vlc/vlcMseVideoEngine';
+
+const SUBTITLE_FILE_REGEX = /\.(srt|vtt|ass|ssa|sub|sbv)$/i;
+const MAX_AUTO_REMUX_BYTES = 750 * 1024 * 1024; // 750 MB safety bound for full-file WASM remux
 
 function formatTime(seconds) {
   if (!isFinite(seconds) || seconds === null || seconds < 0) return '00:00';
@@ -67,8 +77,23 @@ export default function VideoPlayer({
   const containerRef = useRef(null);
   const seekerRef = useRef(null);
   const fileInputRef = useRef(null);
+  const subtitleInputRef = useRef(null);
   const sampleDurationRef = useRef(null);
   const currentFileNameRef = useRef('Local Video');
+  const activeObjectUrlRef = useRef(null);
+
+  // VLC WASM Audio Engine & MSE Streaming Video Engine singletons
+  const vlcAudioEngineRef = useRef(null);
+  if (!vlcAudioEngineRef.current) {
+    vlcAudioEngineRef.current = new VlcAudioEngine();
+  }
+  const vlcMseEngineRef = useRef(null);
+  if (!vlcMseEngineRef.current) {
+    vlcMseEngineRef.current = new VlcMseVideoEngine();
+  }
+  const mediaInfoPromiseRef = useRef(null);
+  const activeFileRef = useRef(null);
+  const [isMseMode, setIsMseMode] = useState(false);
 
   const [currentFileObj, setCurrentFileObj] = useState(null);
   const [videoSrc, setVideoSrc] = useState(null);
@@ -84,19 +109,65 @@ export default function VideoPlayer({
   const [isGeneratingDemo, setIsGeneratingDemo] = useState(false);
   const [videoError, setVideoError] = useState(null);
 
+  // VLC Media Metadata & Audio Engine State
+  const [mediaInfo, setMediaInfo] = useState(null);
+  const [selectedAudioTrackIndex, setSelectedAudioTrackIndex] = useState(0);
+  const [audioEngineMode, setAudioEngineMode] = useState('native'); // 'native' | 'vlc-wasm'
+  const [audioGain, setAudioGain] = useState(1.0); // 0.5 -> 2.0 VLC preamp boost
+  const [isAudioDecoding, setIsAudioDecoding] = useState(false);
+
+  // VLC Remux State (when container/video isn't natively accepted by <video>)
+  const [remuxState, setRemuxState] = useState({ active: false, progress: 0, message: '' });
+  const hasAttemptedRemuxRef = useRef(false);
+
+  // VLC Subtitle (SPU) State (MKV Embedded + Local Imports)
+  const embeddedSubCacheRef = useRef(new Map());
+  const [importedSubtitles, setImportedSubtitles] = useState([]);
+  const [activeSubtitleId, setActiveSubtitleId] = useState('off'); // 'off' | 'emb:idx' | 'loc:id'
+  const [activeSubtitleCues, setActiveSubtitleCues] = useState([]);
+  const [subtitleDelayMs, setSubtitleDelayMs] = useState(0);
+  const [subtitleStyle, setSubtitleStyle] = useState(() => {
+    try {
+      const saved = localStorage.getItem('meowvie-subtitle-style');
+      if (saved) return { ...DEFAULT_SUBTITLE_STYLE, ...JSON.parse(saved) };
+    } catch (_) { }
+    return DEFAULT_SUBTITLE_STYLE;
+  });
+  const [subLoadProgress, setSubLoadProgress] = useState({ key: null, progress: 0 });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('meowvie-subtitle-style', JSON.stringify(subtitleStyle));
+    } catch (_) { }
+  }, [subtitleStyle]);
+
+  // Fullscreen floating chat icon visibility toggle
+  const [showFullscreenChatIcon, setShowFullscreenChatIcon] = useState(() => {
+    try {
+      const saved = localStorage.getItem('meowvie-fs-chat-icon');
+      return saved === null ? true : saved === 'true';
+    } catch (_) {
+      return true;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('meowvie-fs-chat-icon', String(showFullscreenChatIcon));
+    } catch (_) { }
+  }, [showFullscreenChatIcon]);
+
+  // Active Track/Subtitle Popover Menu ('audio' | 'subtitle' | null)
+  const [activeMenu, setActiveMenu] = useState(null);
+
   // Cinema Projector Startup Animation state (triggers when movie loads)
   const [showProjectorStartup, setShowProjectorStartup] = useState(false);
   const [projectorAnimKey, setProjectorAnimKey] = useState(0);
   const isProjectorActiveRef = useRef(false);
-  const lastProjectorTriggerTimeRef = useRef(0);
 
   const triggerProjectorStartup = useCallback(() => {
-    // Guard: strictly ensure only one countdown/projector sequence runs at a time
-    if (isProjectorActiveRef.current) {
-      return;
-    }
+    if (isProjectorActiveRef.current) return;
     isProjectorActiveRef.current = true;
-    lastProjectorTriggerTimeRef.current = Date.now();
     setShowProjectorStartup(true);
     setProjectorAnimKey((k) => k + 1);
   }, []);
@@ -106,33 +177,26 @@ export default function VideoPlayer({
     setShowProjectorStartup(false);
   }, []);
 
-  // Volume OSD overlay state
+  // OSD states
   const [showVolumePopup, setShowVolumePopup] = useState(false);
   const [volumePopupLevel, setVolumePopupLevel] = useState(1);
   const [volumePopupMuted, setVolumePopupMuted] = useState(false);
   const volumePopupTimerRef = useRef(null);
 
-  // Seek OSD overlay state
   const [showSeekPopup, setShowSeekPopup] = useState(false);
   const [seekPopupDirection, setSeekPopupDirection] = useState('forward');
   const [seekAnimKey, setSeekAnimKey] = useState(0);
   const seekPopupTimerRef = useRef(null);
 
-  // Play/Pause Center OSD Overlay state
-  const [playPausePopup, setPlayPausePopup] = useState(null); // 'play' | 'pause' | null
+  const [playPausePopup, setPlayPausePopup] = useState(null);
   const [playPauseAnimKey, setPlayPauseAnimKey] = useState(0);
   const playPauseTimerRef = useRef(null);
-
-  // MKV Metadata (Audio Settings & Multi-Audio Tracks)
-  const [mkvData, setMkvData] = useState(null);
-  const [selectedAudioTrackIndex, setSelectedAudioTrackIndex] = useState(0);
-  const [showAudioMenu, setShowAudioMenu] = useState(false);
 
   // Seeker hover tooltip state
   const [hoverTime, setHoverTime] = useState(null);
   const [hoverPosition, setHoverPosition] = useState(0);
 
-  // Independent hover detection for top bar and bottom cinema controls
+  // Controls hover state
   const [isTopBarHovered, setIsTopBarHovered] = useState(false);
   const [isBottomBarHovered, setIsBottomBarHovered] = useState(false);
   const [isCursorActive, setIsCursorActive] = useState(true);
@@ -142,8 +206,68 @@ export default function VideoPlayer({
   const idleCursorTimerRef = useRef(null);
   const isDirectHoverTopRef = useRef(false);
   const isDirectHoverBottomRef = useRef(false);
+  const isApplyingRemote = useRef(false);
 
-  // Register the external change video trigger callback
+  // Connect VLC Audio Engine decoding status + live video clock + cleanup
+  useEffect(() => {
+    const engine = vlcAudioEngineRef.current;
+    const mseEngine = vlcMseEngineRef.current;
+    engine.onStateChange = ({ decoding }) => {
+      setIsAudioDecoding(Boolean(decoding));
+    };
+    engine.setLiveVideoTimeProvider(() => videoRef.current?.currentTime ?? 0);
+    return () => {
+      engine.setLiveVideoTimeProvider(null);
+      engine.destroy();
+      mseEngine.destroy();
+      if (activeObjectUrlRef.current) {
+        URL.revokeObjectURL(activeObjectUrlRef.current);
+      }
+    };
+  }, []);
+
+  // Keep VLC Audio Engine volume synchronized
+  useEffect(() => {
+    vlcAudioEngineRef.current.setVolume(volume * audioGain, isMuted);
+    if (videoRef.current) {
+      if (audioEngineMode === 'vlc-wasm') {
+        videoRef.current.muted = true;
+      } else {
+        videoRef.current.muted = isMuted;
+        videoRef.current.volume = Math.min(1, Math.max(0, volume));
+      }
+    }
+  }, [volume, audioGain, isMuted, audioEngineMode, videoRef]);
+
+  // Silent native audio safety net: detect if Chromium silently dropped unsupported audio (e.g. unknown MKV/MP4 codec)
+  useEffect(() => {
+    if (!isPlaying || audioEngineMode !== 'native' || !currentFileObj) return;
+    const hasAudioTrack = (mediaInfo?.audioTracks?.length || 0) > 0;
+    if (!hasAudioTrack) return;
+
+    const timer = setTimeout(() => {
+      const video = videoRef.current;
+      if (!video || video.paused) return;
+      if (typeof video.webkitAudioDecodedByteCount === 'number' && video.webkitAudioDecodedByteCount === 0) {
+        console.log('[VLC Core] Browser decoded 0 audio bytes; engaging VLC WASM Audio Decoder automatically');
+        setAudioEngineMode('vlc-wasm');
+        vlcAudioEngineRef.current.configure({
+          file: currentFileObj,
+          audioIndex: selectedAudioTrackIndex,
+          duration: duration || video.duration || 0,
+          enabled: true,
+        });
+        vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate);
+        if (onShowToast) {
+          onShowToast('🎧 Engaged VLC WASM Audio Decoder for unsupported audio track');
+        }
+      }
+    }, 1500);
+
+    return () => clearTimeout(timer);
+  }, [isPlaying, audioEngineMode, currentFileObj, mediaInfo, selectedAudioTrackIndex, duration, videoRef, onShowToast]);
+
+  // Register external change video trigger
   useEffect(() => {
     if (onRegisterChangeVideoTrigger) {
       onRegisterChangeVideoTrigger(() => {
@@ -155,26 +279,46 @@ export default function VideoPlayer({
     }
   }, [onRegisterChangeVideoTrigger]);
 
-  const handleContainerMouseMove = (e) => {
-    // Keep cursor arrow visible while actively moving
+  const bumpCursorActivity = useCallback(() => {
     setIsCursorActive(true);
-    if (idleCursorTimerRef.current) {
-      clearTimeout(idleCursorTimerRef.current);
-    }
+    if (idleCursorTimerRef.current) clearTimeout(idleCursorTimerRef.current);
     idleCursorTimerRef.current = setTimeout(() => {
       setIsCursorActive(false);
-    }, 3000);
+      idleCursorTimerRef.current = null;
+      if (isFullscreen && !activeMenu) {
+        isDirectHoverTopRef.current = false;
+        isDirectHoverBottomRef.current = false;
+        setIsTopBarHovered(false);
+        setIsBottomBarHovered(false);
+      }
+    }, 2500);
+  }, [isFullscreen, activeMenu]);
+
+  // Auto-hide cursor & bars after inactivity whenever entering fullscreen or starting playback
+  useEffect(() => {
+    if (!videoSrc) return;
+    if (isFullscreen || isPlaying) {
+      bumpCursorActivity();
+    } else {
+      setIsCursorActive(true);
+      if (idleCursorTimerRef.current) {
+        clearTimeout(idleCursorTimerRef.current);
+        idleCursorTimerRef.current = null;
+      }
+    }
+  }, [isFullscreen, isPlaying, videoSrc, bumpCursorActivity]);
+
+  const handleContainerMouseMove = (e) => {
+    bumpCursorActivity();
 
     if (!containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
     const mouseY = e.clientY - rect.top;
     const containerHeight = rect.height;
 
-    // Hotspot zones: Top 75px for movie name/top bar, Bottom 115px for down slider & controls
     const TOP_THRESHOLD = 75;
     const BOTTOM_THRESHOLD = containerHeight - 115;
 
-    // Top Bar: only pop up if arrow is placed at the extreme top / above top bar
     if (mouseY <= TOP_THRESHOLD) {
       if (hideTopBarTimerRef.current) {
         clearTimeout(hideTopBarTimerRef.current);
@@ -190,14 +334,13 @@ export default function VideoPlayer({
       }
     }
 
-    // Down Slider / Bottom Controls: only pop up if arrow is placed at the extreme bottom / above controls
     if (mouseY >= BOTTOM_THRESHOLD) {
       if (hideBottomBarTimerRef.current) {
         clearTimeout(hideBottomBarTimerRef.current);
         hideBottomBarTimerRef.current = null;
       }
       setIsBottomBarHovered(true);
-    } else if (!isDirectHoverBottomRef.current && !showAudioMenu) {
+    } else if (!isDirectHoverBottomRef.current && !activeMenu) {
       if (!hideBottomBarTimerRef.current) {
         hideBottomBarTimerRef.current = setTimeout(() => {
           setIsBottomBarHovered(false);
@@ -213,14 +356,15 @@ export default function VideoPlayer({
     isDirectHoverTopRef.current = false;
     isDirectHoverBottomRef.current = false;
     setIsTopBarHovered(false);
-    if (!showAudioMenu) {
+    if (!activeMenu) {
       setIsBottomBarHovered(false);
     }
     setIsCursorActive(false);
   };
 
   const handleContainerClick = () => {
-    setIsCursorActive(true);
+    bumpCursorActivity();
+    if (activeMenu) setActiveMenu(null);
   };
 
   useEffect(() => {
@@ -231,46 +375,358 @@ export default function VideoPlayer({
     };
   }, []);
 
-  // Guard flag to prevent local DOM events from echo-triggering remote actions
-  const isApplyingRemote = useRef(false);
+  // Load an embedded MKV or container subtitle track on demand
+  const handleSelectEmbeddedSubtitle = useCallback(async (trackIdx, fileArg = null, infoArg = null) => {
+    const file = fileArg || currentFileObj;
+    const info = infoArg || mediaInfo;
+    const track = info?.subtitleTracks?.[trackIdx];
+    if (!file || !track) return;
 
-  // Switch Audio Track
-  const handleSelectAudioTrack = (index) => {
+    if (track.textBasedSubtitle === false) {
+      if (onShowToast) {
+        onShowToast('⚠️ Bitmap subtitles (PGS/VobSub) cannot render as text. Import a local .srt or .ass file!');
+      }
+      return;
+    }
+
+    const key = `emb:${trackIdx}`;
+
+    if (embeddedSubCacheRef.current.has(trackIdx)) {
+      const cached = embeddedSubCacheRef.current.get(trackIdx);
+      setActiveSubtitleId(key);
+      setActiveSubtitleCues(cached);
+      setActiveMenu(null);
+      if (onShowToast) onShowToast(`💬 Subtitles: ${track.name} (${cached.length} lines)`);
+      return;
+    }
+
+    try {
+      setSubLoadProgress({ key, progress: 5 });
+      if (onShowToast) onShowToast(`Extracting embedded subtitles: ${track.name}...`);
+
+      let parsed = null;
+      if (info?.isMkv) {
+        parsed = await extractMkvSubtitleTrack(
+          file,
+          track,
+          info.timecodeScale || 1000000,
+          (pct) => setSubLoadProgress({ key, progress: pct })
+        );
+      }
+
+      // Fallback to VLC FFmpeg WASM extractor for compressed MKV tracks or MP4/MOV/TS streams
+      if (!parsed || !parsed.cues || parsed.cues.length === 0) {
+        const streamIdx = typeof track.streamIndex === 'number' ? track.streamIndex : trackIdx;
+        parsed = await vlcWasmCore.extractSubtitleStream(
+          file,
+          streamIdx,
+          (pct) => setSubLoadProgress({ key, progress: pct })
+        );
+      }
+
+      if (parsed && parsed.cues && parsed.cues.length > 0) {
+        embeddedSubCacheRef.current.set(trackIdx, parsed.cues);
+        setMediaInfo((prev) => {
+          if (!prev) return prev;
+          const nextSubs = prev.subtitleTracks.map((t, i) =>
+            i === trackIdx ? { ...t, loadedCueCount: parsed.cues.length } : t
+          );
+          return { ...prev, subtitleTracks: nextSubs };
+        });
+        setActiveSubtitleId(key);
+        setActiveSubtitleCues(parsed.cues);
+        setActiveMenu(null);
+        if (onShowToast) onShowToast(`💬 Loaded ${parsed.cues.length} subtitle lines (${track.name})`);
+      } else if (onShowToast) {
+        onShowToast(`No text cues found in subtitle track "${track.name}"`);
+      }
+    } catch (err) {
+      console.warn('[VLC Subtitles] Failed to load embedded track:', err);
+      if (onShowToast) onShowToast('Failed to extract embedded subtitle track. Try importing a local .srt/.ass file.');
+    } finally {
+      setSubLoadProgress({ key: null, progress: 0 });
+    }
+  }, [currentFileObj, mediaInfo, onShowToast]);
+
+  // Import local subtitle file (.srt, .vtt, .ass, .ssa, .sub, .sbv)
+  const handleImportSubtitleFile = useCallback(async (file) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const { format, cues } = parseVlcSubtitles(text, file.name);
+      if (!cues || cues.length === 0) {
+        if (onShowToast) onShowToast(`No valid subtitle cues found in ${file.name}`);
+        return;
+      }
+
+      const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const newSub = { id, name: file.name, format, cues };
+      setImportedSubtitles((prev) => [...prev, newSub]);
+      setActiveSubtitleId(`loc:${id}`);
+      setActiveSubtitleCues(cues);
+      setActiveMenu(null);
+
+      if (onShowToast) {
+        onShowToast(`💬 Imported ${cues.length} subtitle lines from ${file.name}`);
+      }
+    } catch (err) {
+      console.error('Failed to import subtitle file:', err);
+      if (onShowToast) onShowToast(`Could not read subtitle file: ${file.name}`);
+    }
+  }, [onShowToast]);
+
+  // Switch Audio Track (using VLC WASM Audio Engine whenever needed!)
+  const handleSelectAudioTrack = useCallback((index) => {
+    const track = mediaInfo?.audioTracks?.[index];
     setSelectedAudioTrackIndex(index);
-    setShowAudioMenu(false);
-    const track = mkvData?.audioTracks?.[index];
+    setActiveMenu(null);
 
-    // If browser supports HTMLMediaElement.audioTracks API
     const video = videoRef.current;
-    if (video && video.audioTracks && video.audioTracks.length > index) {
+    const isNativeSupported = index === 0 && (track?.browserNativeAudio !== false);
+
+    // Check if HTMLMediaElement.audioTracks is natively implemented (mainly Safari)
+    const hasNativeApiSwitch = Boolean(video && video.audioTracks && video.audioTracks.length > index);
+    if (hasNativeApiSwitch) {
       for (let i = 0; i < video.audioTracks.length; i++) {
         video.audioTracks[i].enabled = (i === index);
       }
     }
 
-    if (track && onShowToast) {
-      onShowToast(`Switched Audio Setting: ${track.name} (${track.codecName} • ${track.channelString})`);
-    }
-  };
+    const useWasm = Boolean(currentFileObj) && (!isNativeSupported || (index > 0 && !hasNativeApiSwitch));
 
-  // Handle Loading Local Video File (Supports .mkv, .mp4, .webm, etc.)
+    if (useWasm) {
+      setAudioEngineMode('vlc-wasm');
+      vlcAudioEngineRef.current.configure({
+        file: currentFileObj,
+        audioIndex: index,
+        duration: duration || video?.duration || mediaInfo?.duration || 0,
+        enabled: true,
+      });
+      if (video && !video.paused) {
+        vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate);
+      } else {
+        vlcAudioEngineRef.current.fetchChunk(video?.currentTime || 0).catch(() => { });
+      }
+    } else {
+      setAudioEngineMode('native');
+      vlcAudioEngineRef.current.configure({ enabled: false });
+    }
+
+    if (track && onShowToast) {
+      onShowToast(
+        `🔊 Audio: ${track.name} (${track.codecName} • ${track.channelString})${useWasm ? ' via VLC WASM' : ''}`
+      );
+    }
+  }, [mediaInfo, currentFileObj, duration, videoRef, onShowToast]);
+
+  const handleToggleAudioEngineMode = useCallback(() => {
+    if (!currentFileObj) return;
+    const video = videoRef.current;
+    const nextMode = audioEngineMode === 'vlc-wasm' ? 'native' : 'vlc-wasm';
+    setAudioEngineMode(nextMode);
+
+    if (nextMode === 'vlc-wasm') {
+      vlcAudioEngineRef.current.configure({
+        file: currentFileObj,
+        audioIndex: selectedAudioTrackIndex,
+        duration: duration || video?.duration || mediaInfo?.duration || 0,
+        enabled: true,
+      });
+      if (video && !video.paused) {
+        vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate);
+      } else {
+        vlcAudioEngineRef.current.fetchChunk(video?.currentTime || 0).catch(() => { });
+      }
+      if (onShowToast) onShowToast('🎧 Switched to VLC WASM Universal Audio Decoder');
+    } else {
+      vlcAudioEngineRef.current.configure({ enabled: false });
+      if (onShowToast) onShowToast('Switched to Browser Direct Audio Pass-Through');
+    }
+  }, [audioEngineMode, currentFileObj, selectedAudioTrackIndex, duration, mediaInfo, videoRef, onShowToast]);
+
+  // Streaming MSE Remux for multi-GB MKV files rejected natively (e.g. H.264/HEVC + E-AC-3/DTS/TrueHD)
+  const startVlcMseStreaming = useCallback(async (file, info) => {
+    const videoEl = videoRef.current;
+    if (!file || !videoEl || !info?.isMkv || !VlcMseVideoEngine.isSupported()) {
+      return false;
+    }
+
+    // Check if video track has browser-decodable codec
+    if (info.videoTrack && info.videoTrack.browserNative === false && file.size > 250 * 1024 * 1024) {
+      return false;
+    }
+
+    setVideoError(null);
+    setIsMseMode(true);
+
+    // Revoke previous raw file blob URL since MSE will manage its own MediaSource URL
+    if (activeObjectUrlRef.current) {
+      URL.revokeObjectURL(activeObjectUrlRef.current);
+      activeObjectUrlRef.current = null;
+    }
+
+    // Ensure VLC WASM audio engine is enabled for the active audio track
+    const audioIdx = selectedAudioTrackIndex || 0;
+    if ((info.audioTracks?.length || 0) > 0) {
+      setAudioEngineMode('vlc-wasm');
+      vlcAudioEngineRef.current.configure({
+        file,
+        audioIndex: audioIdx,
+        duration: info.duration || 0,
+        enabled: true,
+      });
+      vlcAudioEngineRef.current.fetchChunk(0).catch(() => { });
+    }
+
+    if (onShowToast) {
+      onShowToast('🎬 Engaging VLC Streaming MKV Engine (hardware video + WASM audio)...');
+    }
+
+    return new Promise((resolve) => {
+      vlcMseEngineRef.current.attach(videoEl, file, info, {
+        onStatus: (msg) => {
+          console.log('[VLC MSE]', msg);
+        },
+        onSourceUrlCreated: (mseUrl) => {
+          setVideoSrc(mseUrl);
+        },
+        onReady: ({ duration: mseDur }) => {
+          if (mseDur > 0) setDuration(mseDur);
+          setVideoError(null);
+          if (onShowToast) {
+            onShowToast('✅ VLC MKV Streaming ready — press Play!');
+          }
+          resolve(true);
+        },
+        onError: (err) => {
+          console.warn('[VLC MSE] Streaming setup fallback:', err);
+          setIsMseMode(false);
+          resolve(false);
+        },
+      });
+    });
+  }, [videoRef, selectedAudioTrackIndex, onShowToast]);
+
+  // Run VLC Full-File Remux fallback if MSE is unavailable or container is non-MKV (.avi/.ts/.flv)
+  const runVlcRemux = useCallback(async (file, knownInfo = null, forceTranscode = false) => {
+    if (!file || remuxState.active) return;
+
+    let info = knownInfo;
+    if (!info && mediaInfoPromiseRef.current) {
+      try { info = await mediaInfoPromiseRef.current; } catch (_) { }
+    }
+
+    // Try zero-copy segmented MSE streaming FIRST for MKV files of ANY size!
+    if (!forceTranscode && info?.isMkv && VlcMseVideoEngine.isSupported()) {
+      const mseOk = await startVlcMseStreaming(file, info);
+      if (mseOk) return;
+    }
+
+    if (file.size > MAX_AUTO_REMUX_BYTES && !forceTranscode) {
+      setVideoError(
+        `Browser rejected this format directly (${file.name}). Full-file WASM transcode is skipped automatically over 750MB to protect memory, or click "Try VLC Remux Anyway" below.`
+      );
+      return;
+    }
+
+    try {
+      setVideoError(null);
+      setIsMseMode(false);
+      vlcMseEngineRef.current.destroy();
+      setRemuxState({ active: true, progress: 5, message: 'Probing streams with VLC WASM...' });
+
+      if (!info) {
+        info = await vlcWasmCore.probeMediaFile(file);
+        setMediaInfo(info);
+      }
+
+      const canCopyVideo = !forceTranscode && (
+        info?.videoTrack?.browserNative === true ||
+        info?.videoTrack?.browserNative === 'maybe'
+      );
+
+      setRemuxState({
+        active: true,
+        progress: 12,
+        message: canCopyVideo
+          ? 'VLC Core remuxing video container + transcoding audio...'
+          : 'VLC Core converting video & audio stream for browser playback...',
+      });
+
+      const remuxedUrl = await vlcWasmCore.remuxToPlayableMp4(
+        file,
+        selectedAudioTrackIndex || 0,
+        canCopyVideo,
+        (pct) => setRemuxState((prev) => ({ ...prev, progress: pct }))
+      );
+
+      if (activeObjectUrlRef.current) {
+        URL.revokeObjectURL(activeObjectUrlRef.current);
+      }
+      activeObjectUrlRef.current = remuxedUrl;
+      setVideoSrc(remuxedUrl);
+      setAudioEngineMode('native');
+      vlcAudioEngineRef.current.configure({ enabled: false });
+      setRemuxState({ active: false, progress: 100, message: '' });
+
+      if (onShowToast) onShowToast('✅ VLC Core successfully prepared stream for playback!');
+    } catch (err) {
+      console.error('[VLC Remux] Failed:', err);
+      setRemuxState({ active: false, progress: 0, message: '' });
+      setVideoError(
+        'VLC WASM could not convert this video stream in browser memory. Try an H.264/HEVC MP4, MKV, or WebM file.'
+      );
+    }
+  }, [remuxState.active, selectedAudioTrackIndex, onShowToast, startVlcMseStreaming]);
+
+  // Handle Loading Local Video File (MKV, MP4, WebM, AVI, MOV, TS, FLV, etc.)
   const handleFileSelect = useCallback(async (file) => {
     if (!file) return;
 
+    // If user selected/dropped a subtitle file instead of a video
+    if (SUBTITLE_FILE_REGEX.test(file.name)) {
+      await handleImportSubtitleFile(file);
+      return;
+    }
+
+    vlcMseEngineRef.current.destroy();
+    setIsMseMode(false);
+    activeFileRef.current = file;
+
+    if (activeObjectUrlRef.current) {
+      URL.revokeObjectURL(activeObjectUrlRef.current);
+      activeObjectUrlRef.current = null;
+    }
+
+    hasAttemptedRemuxRef.current = false;
     setVideoError(null);
+    setRemuxState({ active: false, progress: 0, message: '' });
     sampleDurationRef.current = null;
     currentFileNameRef.current = file.name;
     setCurrentFileObj(file);
 
+    // Reset track & subtitle state cleanly for new movie
+    setMediaInfo(null);
+    setSelectedAudioTrackIndex(0);
+    setAudioEngineMode('native');
+    vlcAudioEngineRef.current.configure({ enabled: false });
+    embeddedSubCacheRef.current.clear();
+    setImportedSubtitles([]);
+    setActiveSubtitleId('off');
+    setActiveSubtitleCues([]);
+    setSubtitleDelayMs(0);
+    setActiveMenu(null);
+
     const objectUrl = URL.createObjectURL(file);
+    activeObjectUrlRef.current = objectUrl;
     setVideoSrc(objectUrl);
     setVideoName(file.name);
     setIsPlaying(false);
+    setCurrentTime(0);
 
-    // Trigger Cinema Projector Startup Animation (guarded single run)
+    // Trigger Cinema Projector Startup Animation
     triggerProjectorStartup();
 
-    // Briefly show title and controls for 3.5s upon loading, then auto-hide
     setIsTopBarHovered(true);
     setIsBottomBarHovered(true);
     setTimeout(() => {
@@ -278,39 +734,95 @@ export default function VideoPlayer({
       if (!isDirectHoverBottomRef.current) setIsBottomBarHovered(false);
     }, 3500);
 
-    // Parse Matroska (MKV / WebM) EBML track metadata
-    try {
-      const parsed = await parseMkvMetadata(file);
-      if (parsed) {
-        setMkvData(parsed);
+    // Inspect tracks with VLC MKV Demuxer first (stored in promise ref so onError awaits it cleanly)
+    const parseTask = (async () => {
+      try {
+        let parsed = await demuxMkvHeader(file);
 
-        // Find default or first audio track
-        const defaultAudioIdx = parsed.audioTracks.findIndex((t) => t.isDefault);
-        setSelectedAudioTrackIndex(defaultAudioIdx >= 0 ? defaultAudioIdx : 0);
+        // For non-MKV containers (.mp4, .mov, .avi, .ts, .flv) or if MKV tracks weren't found, probe via VLC WASM
+        if (!parsed || (parsed.audioTracks.length === 0 && parsed.subtitleTracks.length === 0)) {
+          try {
+            parsed = await vlcWasmCore.probeMediaFile(file);
+          } catch (probeErr) {
+            console.warn('[VLC Core] FFprobe fallback skipped:', probeErr);
+          }
+        }
 
-        const audioMsg = parsed.audioTracks.length > 0 ? `${parsed.audioTracks.length} Audio setting(s)` : '';
-        if (audioMsg && onShowToast) {
-          onShowToast(`Loaded MKV: ${file.name} (${audioMsg})`);
+        if (activeFileRef.current !== file) return null;
+
+        if (parsed) {
+          setMediaInfo(parsed);
+          const defaultAudioIdx = Math.max(0, parsed.audioTracks.findIndex((t) => t.isDefault));
+          setSelectedAudioTrackIndex(defaultAudioIdx);
+          const activeAudio = parsed.audioTracks[defaultAudioIdx];
+
+          const needsWasmAudio = Boolean(
+            activeAudio && (!activeAudio.browserNativeAudio || defaultAudioIdx > 0)
+          );
+
+          if (needsWasmAudio) {
+            setAudioEngineMode('vlc-wasm');
+            vlcAudioEngineRef.current.configure({
+              file,
+              audioIndex: defaultAudioIdx,
+              duration: parsed.duration || 0,
+              enabled: true,
+            });
+            // Pre-warm VLC WASM core and chunk 0 during projector startup animation!
+            vlcAudioEngineRef.current.fetchChunk(0).catch(() => { });
+          }
+
+          // Auto-load default/forced embedded text subtitle on small files only;
+          // for multi-GB MKVs, keep startup instant and let the user load any embedded track on demand from Subtitles menu
+          const autoSubIdx = parsed.subtitleTracks.findIndex(
+            (s) => s.textBasedSubtitle !== false && (s.isDefault || s.isForced)
+          );
+
+          if (autoSubIdx >= 0 && parsed.isMkv && file.size <= 200 * 1024 * 1024) {
+            handleSelectEmbeddedSubtitle(autoSubIdx, file, parsed).catch(() => { });
+          }
+
+          const audioSummary = parsed.audioTracks.length > 0
+            ? `${parsed.audioTracks.length} audio (${activeAudio?.codecName || 'Audio'}${needsWasmAudio ? ' via VLC WASM' : ''})`
+            : '';
+          const subSummary = parsed.subtitleTracks.length > 0
+            ? `${parsed.subtitleTracks.length} subtitle(s)`
+            : '';
+          const details = [audioSummary, subSummary].filter(Boolean).join(' • ');
+
+          if (onShowToast) {
+            onShowToast(details ? `Loaded ${file.name} — ${details}` : `Loaded: ${file.name}`);
+          }
         } else if (onShowToast) {
           onShowToast(`Loaded: ${file.name}`);
         }
-      } else {
-        setMkvData(null);
+        return parsed;
+      } catch (err) {
+        console.warn('[VLC Core] Track inspection note:', err);
         if (onShowToast) onShowToast(`Loaded: ${file.name}`);
+        return null;
       }
-    } catch (err) {
-      console.warn('Metadata inspection note:', err);
-      setMkvData(null);
-      if (onShowToast) onShowToast(`Loaded: ${file.name}`);
-    }
-  }, [onShowToast]);
+    })();
 
-  // Handle Drag and Drop
+    mediaInfoPromiseRef.current = parseTask;
+    await parseTask;
+  }, [onShowToast, triggerProjectorStartup, handleImportSubtitleFile, handleSelectEmbeddedSubtitle]);
+
+  // Drag & Drop (Supports dropping BOTH movies AND .srt/.ass/.vtt subtitle files!)
   const handleDrop = (e) => {
     e.preventDefault();
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      const file = e.dataTransfer.files[0];
-      handleFileSelect(file);
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length === 0) return;
+
+    const videoFile = files.find((f) => !SUBTITLE_FILE_REGEX.test(f.name));
+    const subFiles = files.filter((f) => SUBTITLE_FILE_REGEX.test(f.name));
+
+    if (videoFile) {
+      handleFileSelect(videoFile).then(() => {
+        if (subFiles[0]) handleImportSubtitleFile(subFiles[0]);
+      });
+    } else if (subFiles[0]) {
+      handleImportSubtitleFile(subFiles[0]);
     }
   };
 
@@ -318,13 +830,11 @@ export default function VideoPlayer({
     e.preventDefault();
   };
 
-  // Generate Sample Cinema Video for instant testing
+  // Sample video hook (kept intact)
   const handleGenerateSampleVideo = async () => {
     try {
       setIsGeneratingDemo(true);
       setVideoError(null);
-      if (onShowToast) onShowToast('Generating animated cinema test reel (1-2s)...');
-
       const sample = await generateSampleMovieBlob(10, 'Meowvie Cinema Reel');
       sampleDurationRef.current = sample.duration;
       currentFileNameRef.current = sample.name;
@@ -333,10 +843,7 @@ export default function VideoPlayer({
       setVideoName(sample.name);
       setDuration(sample.duration);
       setIsPlaying(false);
-
-      // Trigger Cinema Projector Startup Animation (guarded single run)
       triggerProjectorStartup();
-
       if (onShowToast) onShowToast('Cinema test reel ready! Press play to test sync.');
     } catch (err) {
       console.error('Failed to generate sample video:', err);
@@ -345,28 +852,39 @@ export default function VideoPlayer({
       setIsGeneratingDemo(false);
     }
   };
+  void handleGenerateSampleVideo;
+  void isGeneratingDemo;
 
-  // Listen for video duration and metadata
+  // Video Metadata Loaded
   const handleLoadedMetadata = () => {
     const video = videoRef.current;
     if (!video) return;
     let dur = video.duration;
     if (!isFinite(dur) || isNaN(dur) || dur <= 0) {
-      dur = sampleDurationRef.current || mkvData?.duration || 0;
+      dur = sampleDurationRef.current || mediaInfo?.duration || 0;
     }
     setDuration(dur);
     setVideoError(null);
+
+    if (audioEngineMode === 'vlc-wasm' && currentFileObj) {
+      vlcAudioEngineRef.current.configure({
+        file: currentFileObj,
+        audioIndex: selectedAudioTrackIndex,
+        duration: dur,
+        enabled: true,
+      });
+    }
 
     if (onMetadataLoaded) {
       onMetadataLoaded({
         fileName: currentFileNameRef.current || videoName || 'Local Video',
         duration: dur,
-        fileSize: 0,
+        fileSize: currentFileObj?.size || 0,
       });
     }
   };
 
-  // Video Time & Progress Updates
+  // Video Time & Clock Updates
   const handleNativeTimeUpdate = () => {
     const video = videoRef.current;
     if (!video) return;
@@ -374,9 +892,17 @@ export default function VideoPlayer({
     setCurrentTime(cur);
     if (onTimeUpdate) onTimeUpdate(cur);
 
+    if (isMseMode) {
+      vlcMseEngineRef.current.ensureBufferedAround(cur);
+    }
+
+    if (audioEngineMode === 'vlc-wasm') {
+      vlcAudioEngineRef.current.syncWithVideoClock(cur, !video.paused, video.playbackRate);
+    }
+
     if (video.buffered.length > 0) {
       for (let i = video.buffered.length - 1; i >= 0; i--) {
-        if (video.buffered.start(i) <= cur) {
+        if (video.buffered.start(i) <= cur && cur <= video.buffered.end(i)) {
           setBuffered(video.buffered.end(i));
           break;
         }
@@ -384,86 +910,88 @@ export default function VideoPlayer({
     }
   };
 
-  // Check if current user has permission to control playback
   const canControlPlayback = controlMode === 'co-op' || isHost;
 
-  // Play / Pause Local Trigger
-  const togglePlay = () => {
+  // Play / Pause
+  const togglePlay = useCallback(() => {
     const video = videoRef.current;
     if (!video || !videoSrc) return;
 
-    // Check host-only permission
     if (!canControlPlayback) {
       if (onShowToast) onShowToast('🔒 Host-Only Mode is active: Only the room host can control playback.');
       return;
     }
 
     if (video.paused) {
+      if (audioEngineMode === 'vlc-wasm') {
+        vlcAudioEngineRef.current.ensureContext();
+      }
       video.play()
         .then(() => {
           setIsPlaying(true);
           setVideoError(null);
           triggerPlayPauseOverlay('play');
+          if (audioEngineMode === 'vlc-wasm') {
+            vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate);
+          }
           if (!isApplyingRemote.current && onPlaybackAction) {
             onPlaybackAction('play', video.currentTime);
           }
         })
         .catch((err) => {
-          console.warn('Playback play() was blocked or failed:', err);
+          console.warn('Playback play() failed:', err);
           if (err.name === 'NotAllowedError') {
             if (onShowToast) onShowToast('Autoplay blocked by browser. Click video to play.');
+          } else if (currentFileObj && !hasAttemptedRemuxRef.current) {
+            hasAttemptedRemuxRef.current = true;
+            runVlcRemux(currentFileObj, mediaInfo);
           } else {
-            setVideoError('Browser could not decode this video/audio format (common with HEVC/DTS in MKV). Try an MP4 (H.264) or WebM file.');
+            setVideoError('Browser could not decode this video format.');
           }
         });
     } else {
       video.pause();
       setIsPlaying(false);
       triggerPlayPauseOverlay('pause');
+      if (audioEngineMode === 'vlc-wasm') {
+        vlcAudioEngineRef.current.pause();
+      }
       if (!isApplyingRemote.current && onPlaybackAction) {
         onPlaybackAction('pause', video.currentTime);
       }
     }
-  };
+  }, [
+    videoRef, videoSrc, canControlPlayback, audioEngineMode, onShowToast,
+    onPlaybackAction, currentFileObj, mediaInfo, runVlcRemux
+  ]);
 
-  // Volume OSD Popup trigger (auto fades out after 1 second)
+  // OSD Triggers
   const triggerVolumeOverlay = useCallback((level, muted) => {
     setVolumePopupLevel(level);
     setVolumePopupMuted(muted);
     setShowVolumePopup(true);
-
-    if (volumePopupTimerRef.current) {
-      clearTimeout(volumePopupTimerRef.current);
-    }
+    if (volumePopupTimerRef.current) clearTimeout(volumePopupTimerRef.current);
     volumePopupTimerRef.current = setTimeout(() => {
       setShowVolumePopup(false);
       volumePopupTimerRef.current = null;
     }, 1000);
   }, []);
 
-  // Seek OSD Popup trigger (auto fades out after 1 second)
   const triggerSeekOverlay = useCallback((direction) => {
     setSeekPopupDirection(direction);
     setSeekAnimKey((k) => k + 1);
     setShowSeekPopup(true);
-
-    if (seekPopupTimerRef.current) {
-      clearTimeout(seekPopupTimerRef.current);
-    }
+    if (seekPopupTimerRef.current) clearTimeout(seekPopupTimerRef.current);
     seekPopupTimerRef.current = setTimeout(() => {
       setShowSeekPopup(false);
       seekPopupTimerRef.current = null;
     }, 1000);
   }, []);
 
-  // Play/Pause Center OSD Popup trigger (auto-fades after animation)
   const triggerPlayPauseOverlay = useCallback((action) => {
     setPlayPausePopup(action);
     setPlayPauseAnimKey((k) => k + 1);
-
-    if (playPauseTimerRef.current) {
-      clearTimeout(playPauseTimerRef.current);
-    }
+    if (playPauseTimerRef.current) clearTimeout(playPauseTimerRef.current);
     playPauseTimerRef.current = setTimeout(() => {
       setPlayPausePopup(null);
       playPauseTimerRef.current = null;
@@ -472,19 +1000,13 @@ export default function VideoPlayer({
 
   useEffect(() => {
     return () => {
-      if (volumePopupTimerRef.current) {
-        clearTimeout(volumePopupTimerRef.current);
-      }
-      if (seekPopupTimerRef.current) {
-        clearTimeout(seekPopupTimerRef.current);
-      }
-      if (playPauseTimerRef.current) {
-        clearTimeout(playPauseTimerRef.current);
-      }
+      if (volumePopupTimerRef.current) clearTimeout(volumePopupTimerRef.current);
+      if (seekPopupTimerRef.current) clearTimeout(seekPopupTimerRef.current);
+      if (playPauseTimerRef.current) clearTimeout(playPauseTimerRef.current);
     };
   }, []);
 
-  // Relative Seek (-5s, +5s)
+  // Relative Seek
   const handleRelativeSeek = useCallback((delta) => {
     const video = videoRef.current;
     if (!video || !videoSrc) return;
@@ -501,14 +1023,22 @@ export default function VideoPlayer({
     setCurrentTime(newTime);
     video.currentTime = newTime;
 
+    if (audioEngineMode === 'vlc-wasm') {
+      if (!video.paused) {
+        vlcAudioEngineRef.current.startAt(newTime, video.playbackRate);
+      } else {
+        vlcAudioEngineRef.current.fetchChunk(newTime).catch(() => { });
+      }
+    }
+
     triggerSeekOverlay(delta > 0 ? 'forward' : 'backward');
 
     if (!isApplyingRemote.current && onPlaybackAction) {
       onPlaybackAction('seek', newTime);
     }
-  }, [videoSrc, canControlPlayback, duration, onShowToast, onPlaybackAction, triggerSeekOverlay]);
+  }, [videoRef, videoSrc, canControlPlayback, duration, audioEngineMode, onShowToast, onPlaybackAction, triggerSeekOverlay]);
 
-  // Seeker Click / Scrub
+  // Seeker Click
   const handleSeekClick = (e) => {
     const video = videoRef.current;
     const seeker = seekerRef.current;
@@ -527,12 +1057,19 @@ export default function VideoPlayer({
     setCurrentTime(targetTime);
     video.currentTime = targetTime;
 
+    if (audioEngineMode === 'vlc-wasm') {
+      if (!video.paused) {
+        vlcAudioEngineRef.current.startAt(targetTime, video.playbackRate);
+      } else {
+        vlcAudioEngineRef.current.fetchChunk(targetTime).catch(() => { });
+      }
+    }
+
     if (!isApplyingRemote.current && onPlaybackAction) {
       onPlaybackAction('seek', targetTime);
     }
   };
 
-  // Seeker Hover for Tooltip
   const handleSeekerMouseMove = (e) => {
     const seeker = seekerRef.current;
     if (!seeker || !duration) return;
@@ -551,24 +1088,17 @@ export default function VideoPlayer({
     const val = parseFloat(e.target.value);
     setVolume(val);
     const muted = val === 0;
-    if (videoRef.current) {
-      videoRef.current.volume = val;
-      videoRef.current.muted = muted;
-    }
     setIsMuted(muted);
     triggerVolumeOverlay(val, muted);
   };
 
   const toggleMute = useCallback(() => {
-    if (!videoRef.current) return;
     const newMuted = !isMuted;
-    videoRef.current.muted = newMuted;
     setIsMuted(newMuted);
     let targetVol = volume;
     if (!newMuted && volume === 0) {
       targetVol = 0.5;
       setVolume(0.5);
-      if (videoRef.current) videoRef.current.volume = 0.5;
     }
     triggerVolumeOverlay(newMuted ? 0 : targetVol, newMuted);
   }, [isMuted, volume, triggerVolumeOverlay]);
@@ -579,19 +1109,14 @@ export default function VideoPlayer({
       let newVol = Math.round((current + delta) * 100) / 100;
       newVol = Math.max(0, Math.min(1, newVol));
       const muted = newVol === 0;
-
-      if (videoRef.current) {
-        videoRef.current.volume = newVol;
-        videoRef.current.muted = muted;
-      }
       setIsMuted(muted);
       triggerVolumeOverlay(newVol, muted);
       return newVol;
     });
   }, [isMuted, triggerVolumeOverlay]);
 
-  // Fullscreen: Expands the video container to fill the entire physical screen (F11 effect)
-  const toggleFullscreen = () => {
+  // Fullscreen
+  const toggleFullscreen = useCallback(() => {
     const container = containerRef.current;
     if (!container) return;
 
@@ -604,10 +1129,8 @@ export default function VideoPlayer({
 
     if (!isCurrentlyFs) {
       const opts = { navigationUI: 'hide' };
-      // Request native fullscreen with navigationUI: 'hide' to hide browser tabs and address bar
       if (container.requestFullscreen) {
-        container.requestFullscreen(opts).catch((err) => {
-          console.warn('container.requestFullscreen failed, trying documentElement:', err);
+        container.requestFullscreen(opts).catch(() => {
           document.documentElement.requestFullscreen?.(opts).catch(console.error);
         });
       } else if (container.webkitRequestFullscreen) {
@@ -619,18 +1142,14 @@ export default function VideoPlayer({
       if (onFullscreenChange) onFullscreenChange(true);
     } else {
       if (document.fullscreenElement || document.webkitFullscreenElement) {
-        if (document.exitFullscreen) {
-          document.exitFullscreen().catch(console.error);
-        } else if (document.webkitExitFullscreen) {
-          document.webkitExitFullscreen();
-        }
+        if (document.exitFullscreen) document.exitFullscreen().catch(console.error);
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
       }
       setIsFullscreen(false);
       if (onFullscreenChange) onFullscreenChange(false);
     }
-  };
+  }, [isFullscreen, onFullscreenChange]);
 
-  // Sync fullscreen state with document events and hardware F11 window expansion
   useEffect(() => {
     const checkFullscreen = () => {
       const isDocFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
@@ -646,7 +1165,6 @@ export default function VideoPlayer({
     document.addEventListener('fullscreenchange', checkFullscreen);
     document.addEventListener('webkitfullscreenchange', checkFullscreen);
     window.addEventListener('resize', checkFullscreen);
-
     return () => {
       document.removeEventListener('fullscreenchange', checkFullscreen);
       document.removeEventListener('webkitfullscreenchange', checkFullscreen);
@@ -654,7 +1172,7 @@ export default function VideoPlayer({
     };
   }, [onFullscreenChange]);
 
-  // Remote Action Handling (Applying peer's play/pause/seek)
+  // Remote Action Handling
   useEffect(() => {
     if (!remoteAction || !videoRef.current) return;
     const video = videoRef.current;
@@ -665,6 +1183,9 @@ export default function VideoPlayer({
     if (remoteAction.type === 'seek') {
       setCurrentTime(targetTime);
       video.currentTime = targetTime;
+      if (audioEngineMode === 'vlc-wasm' && !video.paused) {
+        vlcAudioEngineRef.current.startAt(targetTime, video.playbackRate);
+      }
     } else if (remoteAction.type === 'play') {
       if (Math.abs(video.currentTime - targetTime) > 0.4) {
         setCurrentTime(targetTime);
@@ -674,13 +1195,16 @@ export default function VideoPlayer({
         .then(() => {
           setIsPlaying(true);
           triggerPlayPauseOverlay('play');
+          if (audioEngineMode === 'vlc-wasm') {
+            vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate);
+          }
         })
         .catch((err) => {
           console.warn('Remote play blocked by browser:', err);
           if (err.name === 'NotAllowedError') {
             video.muted = true;
             setIsMuted(true);
-            video.play().then(() => setIsPlaying(true)).catch(() => {});
+            video.play().then(() => setIsPlaying(true)).catch(() => { });
             if (onShowToast) onShowToast('🔇 Partner started playback (click unmute to enable audio)');
           }
         });
@@ -689,6 +1213,9 @@ export default function VideoPlayer({
       video.pause();
       setIsPlaying(false);
       triggerPlayPauseOverlay('pause');
+      if (audioEngineMode === 'vlc-wasm') {
+        vlcAudioEngineRef.current.pause();
+      }
     }
 
     const t = setTimeout(() => {
@@ -696,28 +1223,23 @@ export default function VideoPlayer({
     }, 350);
 
     return () => clearTimeout(t);
-  }, [remoteAction, onShowToast]);
+  }, [remoteAction, audioEngineMode, videoRef, onShowToast, triggerPlayPauseOverlay]);
 
-  // Keyboard Shortcuts: Space (Play/Pause), Left/Right Arrow (Seek), Up/Down Arrow (Volume), M (Mute), F (Fullscreen)
+  // Keyboard Shortcuts: Space, Arrows, M, F, plus VLC G/H (Subtitle Sync), V (Cycle Subtitles), B (Cycle Audio)
   useEffect(() => {
     const handleKeyDown = (e) => {
-      // Never intercept if user is typing in chat, text inputs, or contentEditable
       const tag = document.activeElement?.tagName;
       const isTextInput = (
         (tag === 'INPUT' && document.activeElement?.type !== 'range') ||
         tag === 'TEXTAREA' ||
         document.activeElement?.isContentEditable
       );
-      if (isTextInput) {
-        return;
-      }
+      if (isTextInput) return;
 
       if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') {
         e.preventDefault();
         e.stopPropagation();
-        if (document.activeElement && document.activeElement.tagName === 'BUTTON') {
-          document.activeElement.blur();
-        }
+        if (document.activeElement?.tagName === 'BUTTON') document.activeElement.blur();
         togglePlay();
         setIsCursorActive(true);
       } else if (e.code === 'ArrowLeft' || e.key === 'ArrowLeft') {
@@ -749,8 +1271,56 @@ export default function VideoPlayer({
         e.preventDefault();
         toggleFullscreen();
         setIsCursorActive(true);
+      } else if ((e.code === 'KeyG' || e.key === 'g' || e.key === 'G') && activeSubtitleId !== 'off') {
+        e.preventDefault();
+        setSubtitleDelayMs((prev) => {
+          const next = prev - 250;
+          if (onShowToast) onShowToast(`💬 Subtitle delay: ${(next / 1000).toFixed(2)}s`);
+          return next;
+        });
+      } else if ((e.code === 'KeyH' || e.key === 'h' || e.key === 'H') && activeSubtitleId !== 'off') {
+        e.preventDefault();
+        setSubtitleDelayMs((prev) => {
+          const next = prev + 250;
+          if (onShowToast) onShowToast(`💬 Subtitle delay: ${(next / 1000).toFixed(2)}s`);
+          return next;
+        });
+      } else if (e.code === 'KeyB' || e.key === 'b' || e.key === 'B') {
+        const tracks = mediaInfo?.audioTracks || [];
+        if (tracks.length > 1) {
+          e.preventDefault();
+          const nextIdx = (selectedAudioTrackIndex + 1) % tracks.length;
+          handleSelectAudioTrack(nextIdx);
+        }
+      } else if (e.code === 'KeyV' || e.key === 'v' || e.key === 'V') {
+        const embCount = mediaInfo?.subtitleTracks?.length || 0;
+        if (embCount > 0 || importedSubtitles.length > 0) {
+          e.preventDefault();
+          const options = [
+            'off',
+            ...(mediaInfo?.subtitleTracks || []).map((_, i) => `emb:${i}`),
+            ...importedSubtitles.map((s) => `loc:${s.id}`),
+          ];
+          const curIdx = options.indexOf(activeSubtitleId);
+          const nextOpt = options[(curIdx + 1) % options.length];
+          if (nextOpt === 'off') {
+            setActiveSubtitleId('off');
+            setActiveSubtitleCues([]);
+            if (onShowToast) onShowToast('💬 Subtitles: Disabled');
+          } else if (nextOpt.startsWith('emb:')) {
+            handleSelectEmbeddedSubtitle(parseInt(nextOpt.slice(4), 10));
+          } else if (nextOpt.startsWith('loc:')) {
+            const sub = importedSubtitles.find((s) => `loc:${s.id}` === nextOpt);
+            if (sub) {
+              setActiveSubtitleId(nextOpt);
+              setActiveSubtitleCues(sub.cues);
+              if (onShowToast) onShowToast(`💬 Subtitles: ${sub.name}`);
+            }
+          }
+        }
+      } else if (e.code === 'Escape' && activeMenu) {
+        setActiveMenu(null);
       } else if (e.code === 'F11' || e.key === 'F11') {
-        // Let the browser toggle F11 window mode, and sync our internal fullscreen layout state
         setTimeout(() => {
           const isDocFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
           const isWindowFs = (
@@ -764,7 +1334,11 @@ export default function VideoPlayer({
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [togglePlay, handleRelativeSeek, adjustVolume, toggleMute, toggleFullscreen]);
+  }, [
+    togglePlay, handleRelativeSeek, adjustVolume, toggleMute, toggleFullscreen,
+    activeSubtitleId, mediaInfo, selectedAudioTrackIndex, importedSubtitles,
+    handleSelectAudioTrack, handleSelectEmbeddedSubtitle, activeMenu, onShowToast
+  ]);
 
   const triggerOpenVideoPicker = () => {
     if (fileInputRef.current) {
@@ -773,30 +1347,45 @@ export default function VideoPlayer({
     }
   };
 
-  const activeAudioTrack = mkvData?.audioTracks?.[selectedAudioTrackIndex];
+  const triggerOpenSubtitlePicker = () => {
+    if (subtitleInputRef.current) {
+      subtitleInputRef.current.value = '';
+      subtitleInputRef.current.click();
+    }
+  };
+
+  const activeAudioTrack = mediaInfo?.audioTracks?.[selectedAudioTrackIndex];
+  const totalSubCount = (mediaInfo?.subtitleTracks?.length || 0) + importedSubtitles.length;
+  const controlsAreVisible = Boolean(activeMenu || (isBottomBarHovered && (!isFullscreen || isCursorActive)));
+  const isTopBarVisible = Boolean(isTopBarHovered && (!isFullscreen || isCursorActive || activeMenu));
+  const isControlsHidden = Boolean(
+    !isCursorActive &&
+    !activeMenu &&
+    ((isFullscreen && videoSrc) || (isPlaying && !isTopBarHovered && !isBottomBarHovered))
+  );
 
   return (
     <div className="player-wrapper" onDrop={handleDrop} onDragOver={handleDragOver}>
-      {/* Ambient backlight glow effect behind the player */}
-      <div className={`ambient-glow ${!ambientGlow || !isPlaying ? 'dim' : ''}`} />
+      {!isFullscreen && (
+        <div className={`ambient-glow ${!ambientGlow || !isPlaying ? 'dim' : ''}`} />
+      )}
 
       <div
-        className={`video-container ${isFullscreen ? 'is-fullscreen' : ''} ${(!isCursorActive && isPlaying && !isTopBarHovered && !isBottomBarHovered && !showAudioMenu) ? 'controls-hidden' : ''}`}
+        className={`video-container ${isFullscreen ? 'is-fullscreen' : ''} ${isControlsHidden ? 'controls-hidden' : ''}`}
         ref={containerRef}
         onMouseMove={handleContainerMouseMove}
         onMouseLeave={handleContainerMouseLeave}
-        onTouchStart={(e) => {
+        onTouchStart={() => {
           setIsCursorActive(true);
           setIsBottomBarHovered((prev) => !prev);
         }}
         onClick={handleContainerClick}
       >
-        {/* Floating Reactions Overlay */}
         <FloatingReactions reactions={reactions} />
 
-        {/* Fullscreen Interactive Chat Overlay */}
         <FullscreenChatOverlay
           isFullscreen={isFullscreen}
+          showChatButton={showFullscreenChatIcon}
           messages={messages}
           currentUser={currentUser}
           currentVideoTime={currentTime}
@@ -805,7 +1394,6 @@ export default function VideoPlayer({
           onSeekToTime={onSeekToTime}
         />
 
-        {/* Fullscreen Toast Notifications (Playback sync, seeks, partner actions) */}
         {isFullscreen && toasts && toasts.length > 0 && (
           <div className="toast-container fullscreen-toast-container" aria-live="polite">
             {toasts.map((toast) => (
@@ -821,25 +1409,21 @@ export default function VideoPlayer({
           </div>
         )}
 
-        {/* Fullscreen Walkie Talkie Speaking Indicator (Shown whenever someone turns on mic/speaks, both playing & paused/not playing) */}
         {isFullscreen && activeSpeakers && activeSpeakers.size > 0 && (
           <div className="walkie-talkie-indicator video-player-speaker-indicator" aria-live="polite">
             <span style={{ fontSize: '1.2rem' }}>🎙️</span>
             <span>
-              {Array.from(activeSpeakers).map(id => {
+              {Array.from(activeSpeakers).map((id) => {
                 if (id === 'local') return 'You';
-                const user = users?.find(u => u.id === id);
+                const user = users?.find((u) => u.id === id);
                 return user ? user.username : 'Someone';
               }).join(', ')} speaking...
             </span>
           </div>
         )}
 
-        {/* Left-Side Screen Volume OSD Overlay */}
-        <div
-          className={`volume-osd-overlay ${showVolumePopup ? 'visible' : ''}`}
-          aria-live="polite"
-        >
+        {/* Volume OSD */}
+        <div className={`volume-osd-overlay ${showVolumePopup ? 'visible' : ''}`} aria-live="polite">
           <div className="volume-osd-icon">
             {volumePopupMuted || volumePopupLevel === 0 ? (
               <VolumeX size={22} />
@@ -852,23 +1436,18 @@ export default function VideoPlayer({
           <div className="volume-osd-bar-track">
             <div
               className="volume-osd-bar-fill"
-              style={{
-                height: `${volumePopupMuted ? 0 : Math.round(volumePopupLevel * 100)}%`
-              }}
+              style={{ height: `${volumePopupMuted ? 0 : Math.round(volumePopupLevel * 100)}%` }}
             />
           </div>
           <span className="volume-osd-value">
             {volumePopupMuted || volumePopupLevel === 0
               ? '0%'
-              : `${Math.round(volumePopupLevel * 100)}%`}
+              : `${Math.round(volumePopupLevel * (audioEngineMode === 'vlc-wasm' ? audioGain : 1) * 100)}%`}
           </span>
         </div>
 
-        {/* Seek OSD Overlay (5s left and right) */}
-        <div
-          className={`seek-osd-overlay ${seekPopupDirection} ${showSeekPopup ? 'visible' : ''}`}
-          aria-live="polite"
-        >
+        {/* Seek OSD */}
+        <div className={`seek-osd-overlay ${seekPopupDirection} ${showSeekPopup ? 'visible' : ''}`} aria-live="polite">
           <div key={seekAnimKey} className="seek-osd-badge">
             {seekPopupDirection === 'forward' ? (
               <>
@@ -884,13 +1463,9 @@ export default function VideoPlayer({
           </div>
         </div>
 
-        {/* Center Play/Pause OSD Pop-up Overlay */}
+        {/* Center Play/Pause OSD */}
         {playPausePopup && (
-          <div
-            key={playPauseAnimKey}
-            className={`play-pause-osd-overlay ${playPausePopup}`}
-            aria-hidden="true"
-          >
+          <div key={playPauseAnimKey} className={`play-pause-osd-overlay ${playPausePopup}`} aria-hidden="true">
             <div className="play-pause-osd-badge">
               {playPausePopup === 'play' ? (
                 <Play size={44} className="play-pause-osd-icon play-icon" />
@@ -901,20 +1476,33 @@ export default function VideoPlayer({
           </div>
         )}
 
-        {/* Cinema Projector Startup Animation (Triggered when movie is loaded) */}
-        {showProjectorStartup && videoSrc && (
+        {/* VLC SPU Subtitle Overlay */}
+        {videoSrc && !videoError && !remuxState.active && (
+          <VlcSubtitleOverlay
+            cues={activeSubtitleCues}
+            enabled={activeSubtitleId !== 'off'}
+            videoRef={videoRef}
+            isPlaying={isPlaying}
+            delayMs={subtitleDelayMs}
+            subtitleStyle={subtitleStyle}
+            controlsVisible={controlsAreVisible}
+          />
+        )}
+
+        {/* Cinema Projector Startup Animation */}
+        {showProjectorStartup && videoSrc && !remuxState.active && (
           <ProjectorStartupOverlay
             key={projectorAnimKey}
             movieTitle={videoName}
-            duration={duration || videoRef.current?.duration || sampleDurationRef.current || 0}
+            duration={duration || videoRef.current?.duration || sampleDurationRef.current || mediaInfo?.duration || 0}
             onComplete={handleProjectorComplete}
           />
         )}
 
-        {/* Top Header Bar inside Video Player - Only pops up when arrow is placed at the extreme top */}
+        {/* Top Bar inside Video Player */}
         {videoSrc && !videoError && (
           <div
-            className={`player-top-bar ${isTopBarHovered ? 'visible' : ''}`}
+            className={`player-top-bar ${isTopBarVisible ? 'visible' : ''}`}
             onMouseEnter={() => {
               isDirectHoverTopRef.current = true;
               if (hideTopBarTimerRef.current) {
@@ -934,6 +1522,13 @@ export default function VideoPlayer({
             <div className="player-file-info">
               <Film size={15} color="#ff2a6d" />
               <span className="player-file-name" title={videoName}>{videoName}</span>
+              {activeAudioTrack && (
+                <span className="vlc-topbar-codec-chip" title="Active VLC Audio Stream">
+                  <Cpu size={11} />
+                  {activeAudioTrack.codecName}
+                  {audioEngineMode === 'vlc-wasm' ? ' • WASM' : ''}
+                </span>
+              )}
             </div>
 
             <div className="player-top-actions">
@@ -946,6 +1541,20 @@ export default function VideoPlayer({
                   <span>{isHost ? 'Host Controls Active' : 'Host-Only Mode (Locked)'}</span>
                 </div>
               )}
+
+              <button
+                type="button"
+                className={`player-track-pill player-chat-toggle-btn ${!showFullscreenChatIcon ? 'is-hidden' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowFullscreenChatIcon((prev) => !prev);
+                }}
+                title={showFullscreenChatIcon ? 'Hide floating chat icon in fullscreen' : 'Show floating chat icon in fullscreen'}
+                aria-label={showFullscreenChatIcon ? 'Hide floating chat icon in fullscreen' : 'Show floating chat icon in fullscreen'}
+              >
+                {showFullscreenChatIcon ? <MessageSquareOff size={13} color="#FF7A6B" /> : <MessageSquare size={13} color="#FFE8A3" />}
+                <span>{showFullscreenChatIcon ? 'Hide Chat Icon' : 'Show Chat Icon'}</span>
+              </button>
             </div>
           </div>
         )}
@@ -956,51 +1565,132 @@ export default function VideoPlayer({
             ref={videoRef}
             src={videoSrc}
             playsInline
+            muted={audioEngineMode === 'vlc-wasm' ? true : isMuted}
             className="video-element"
             onTimeUpdate={handleNativeTimeUpdate}
             onLoadedMetadata={handleLoadedMetadata}
-            onPlay={() => setIsPlaying(true)}
-            onPause={() => setIsPlaying(false)}
+            onPlay={() => {
+              setIsPlaying(true);
+              if (isMseMode && videoRef.current) {
+                vlcMseEngineRef.current.ensureBufferedAround(videoRef.current.currentTime);
+              }
+              if (audioEngineMode === 'vlc-wasm' && videoRef.current) {
+                vlcAudioEngineRef.current.startAt(videoRef.current.currentTime, videoRef.current.playbackRate);
+              }
+            }}
+            onPause={() => {
+              setIsPlaying(false);
+              if (audioEngineMode === 'vlc-wasm') {
+                vlcAudioEngineRef.current.pause();
+              }
+            }}
+            onSeeking={() => {
+              const v = videoRef.current;
+              if (!v) return;
+              if (isMseMode) {
+                vlcMseEngineRef.current.ensureBufferedAround(v.currentTime, true);
+              }
+              if (audioEngineMode === 'vlc-wasm') {
+                if (!v.paused) {
+                  vlcAudioEngineRef.current.startAt(v.currentTime, v.playbackRate);
+                } else {
+                  vlcAudioEngineRef.current.fetchChunk(v.currentTime).catch(() => { });
+                }
+              }
+            }}
+            onSeeked={() => {
+              const v = videoRef.current;
+              if (!v) return;
+              setCurrentTime(v.currentTime);
+              if (isMseMode) {
+                vlcMseEngineRef.current.ensureBufferedAround(v.currentTime, true);
+              }
+              if (audioEngineMode === 'vlc-wasm') {
+                if (!v.paused) {
+                  vlcAudioEngineRef.current.syncWithVideoClock(v.currentTime, true, v.playbackRate);
+                } else {
+                  vlcAudioEngineRef.current.fetchChunk(v.currentTime).catch(() => { });
+                }
+              }
+            }}
             onClick={(e) => {
               e.stopPropagation();
+              if (activeMenu) {
+                setActiveMenu(null);
+                return;
+              }
               togglePlay();
             }}
             onDoubleClick={toggleFullscreen}
-            onError={(e) => {
+            onError={async (e) => {
               console.error('HTML5 video playback error:', e);
-              setVideoError(
-                'Browser could not decode this video/audio format (common with HEVC/DTS in MKV). Try an MP4 (H.264) or WebM file.'
-              );
+              if (currentFileObj && !hasAttemptedRemuxRef.current) {
+                hasAttemptedRemuxRef.current = true;
+                let info = mediaInfo;
+                if (!info && mediaInfoPromiseRef.current) {
+                  try { info = await mediaInfoPromiseRef.current; } catch (_) { }
+                }
+                runVlcRemux(currentFileObj, info);
+              } else {
+                setVideoError(
+                  'Browser could not decode this video/container format directly.'
+                );
+              }
             }}
           />
         )}
 
+        {/* VLC Core Remux Progress Overlay */}
+        {remuxState.active && (
+          <div className="vlc-remux-overlay">
+            <div className="vlc-remux-card">
+              <Loader2 size={36} className="spin" color="#E7A227" />
+              <h3>VLC Core Preparing Stream</h3>
+              <p>{remuxState.message || 'Processing media tracks...'}</p>
+              <div className="vlc-remux-bar">
+                <div className="vlc-remux-fill" style={{ width: `${remuxState.progress}%` }} />
+              </div>
+              <span className="vlc-remux-pct">{remuxState.progress}%</span>
+            </div>
+          </div>
+        )}
+
         {/* Error View */}
-        {videoError && (
+        {videoError && !remuxState.active && (
           <div className="video-error-overlay">
             <div className="video-error-icon">
               <AlertTriangle size={42} color="#f43f5e" />
             </div>
-            <h3 className="video-error-title">Unable to Play Video</h3>
+            <h3 className="video-error-title">Unable to Play Video Directly</h3>
             <p className="video-error-desc">{videoError}</p>
 
-            {mkvData && (
+            {mediaInfo && (
               <div className="mkv-error-details">
-                <strong>Detected File Tracks:</strong>
+                <strong>VLC Detected Tracks:</strong>
                 <div className="mkv-tracks-preview">
-                  {mkvData.videoTrack && <div>🎬 Video: {mkvData.videoTrack.codecName} ({mkvData.videoTrack.width}x{mkvData.videoTrack.height})</div>}
-                  {mkvData.audioTracks.map((a, i) => (
+                  {mediaInfo.videoTrack && (
+                    <div>🎬 Video: {mediaInfo.videoTrack.codecName} ({mediaInfo.videoTrack.width}x{mediaInfo.videoTrack.height})</div>
+                  )}
+                  {mediaInfo.audioTracks.map((a, i) => (
                     <div key={i}>🔊 Audio {i + 1}: {a.name} ({a.codecName} • {a.channelString})</div>
+                  ))}
+                  {mediaInfo.subtitleTracks.map((s, i) => (
+                    <div key={i}>💬 Sub {i + 1}: {s.name} ({s.codecName})</div>
                   ))}
                 </div>
               </div>
             )}
 
-            <div className="video-error-actions">
-              <button
-                className="btn-file-select"
-                onClick={triggerOpenVideoPicker}
-              >
+            <div className="video-error-actions" style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', justifyContent: 'center' }}>
+              {currentFileObj && (
+                <button
+                  className="btn-file-select"
+                  onClick={() => runVlcRemux(currentFileObj, mediaInfo, true)}
+                >
+                  <Sparkles size={18} /> Try VLC Remux / Transcode
+                </button>
+              )}
+              <button className="btn-file-select" onClick={triggerOpenVideoPicker}>
                 <Upload size={18} /> Choose Another Video File
               </button>
             </div>
@@ -1008,42 +1698,50 @@ export default function VideoPlayer({
         )}
 
         {/* Dropzone View if no file loaded */}
-        {!videoSrc && (
+        {!videoSrc && !remuxState.active && (
           <div className="dropzone-overlay">
             <div className="dropzone-icon">
               <Film size={36} />
             </div>
             <h3 className="dropzone-title">Load Movie File</h3>
             <p className="dropzone-desc">
-              Drag & drop your local video file (<strong>.mkv</strong>, <strong>.mp4</strong>, <strong>.webm</strong>, .mov).
-              Files stay 100% on your device and are never uploaded. Multiple audio settings are automatically detected!
+              <strong>.mkv</strong>, <strong>.mp4</strong>, <strong>.webm</strong>, <strong>.mov</strong>, <strong>.avi</strong>, .m4v, .ts, .flv, .wmv &bull; Subtitles: <strong>.srt</strong>, <strong>.ass</strong>, <strong>.vtt</strong>
             </p>
 
-            <button
-              className="btn-file-select"
-              onClick={triggerOpenVideoPicker}
-            >
-              <Upload size={18} /> Choose Video File (.mkv, .mp4, .webm)
+            <button className="btn-file-select" onClick={triggerOpenVideoPicker}>
+              <Upload size={18} /> Choose Video File
             </button>
           </div>
         )}
 
-        {/* Hidden File Input */}
+        {/* Hidden Video File Input */}
         <input
           type="file"
           ref={fileInputRef}
           style={{ display: 'none' }}
-          accept="video/*,.mkv,.mp4,.webm,.mov,.m4v"
+          accept="video/*,.mkv,.mp4,.webm,.mov,.m4v,.avi,.ts,.flv,.wmv"
           onChange={(e) => {
             const file = e.target.files?.[0];
             if (file) handleFileSelect(file);
           }}
         />
 
-        {/* Cinema Controls Bar - Only pops up when arrow is placed at the extreme bottom */}
-        {videoSrc && !videoError && (
+        {/* Hidden Subtitle File Input */}
+        <input
+          type="file"
+          ref={subtitleInputRef}
+          style={{ display: 'none' }}
+          accept=".srt,.vtt,.ass,.ssa,.sub,.sbv,text/vtt,text/plain"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) handleImportSubtitleFile(file);
+          }}
+        />
+
+        {/* Cinema Controls Bar */}
+        {videoSrc && !videoError && !remuxState.active && (
           <div
-            className={`cinema-controls ${(isBottomBarHovered || showAudioMenu) ? 'visible' : ''}`}
+            className={`cinema-controls ${controlsAreVisible ? 'visible' : ''}`}
             onMouseEnter={() => {
               isDirectHoverBottomRef.current = true;
               if (hideBottomBarTimerRef.current) {
@@ -1054,7 +1752,7 @@ export default function VideoPlayer({
             }}
             onMouseLeave={() => {
               isDirectHoverBottomRef.current = false;
-              if (!showAudioMenu) {
+              if (!activeMenu) {
                 hideBottomBarTimerRef.current = setTimeout(() => {
                   setIsBottomBarHovered(false);
                   hideBottomBarTimerRef.current = null;
@@ -1062,7 +1760,7 @@ export default function VideoPlayer({
               }
             }}
           >
-            {/* Seeker / Progress */}
+            {/* Seeker */}
             <div
               className={`seeker-wrapper ${!canControlPlayback ? 'locked' : ''}`}
               ref={seekerRef}
@@ -1072,24 +1770,20 @@ export default function VideoPlayer({
               title={!canControlPlayback ? 'Seek locked: Host-Only Mode is active' : ''}
             >
               <div className="seeker-track">
-                {/* Buffered bar */}
                 <div
                   className="seeker-buffer"
                   style={{ width: `${isFinite(duration) && duration > 0 ? (buffered / duration) * 100 : 0}%` }}
                 />
-                {/* Current progress fill */}
                 <div
                   className="seeker-fill"
                   style={{ width: `${isFinite(duration) && duration > 0 ? (currentTime / duration) * 100 : 0}%` }}
                 />
-                {/* Scrubber thumb */}
                 <div
                   className="seeker-thumb"
                   style={{ left: `${isFinite(duration) && duration > 0 ? (currentTime / duration) * 100 : 0}%` }}
                 />
               </div>
 
-              {/* Hover Tooltip */}
               {hoverTime !== null && canControlPlayback && (
                 <div className="seeker-tooltip" style={{ left: `${hoverPosition}px` }}>
                   {formatTime(hoverTime)}
@@ -1101,6 +1795,7 @@ export default function VideoPlayer({
             <div className="controls-row">
               <div className="controls-left">
                 <button
+                  type="button"
                   className={`ctrl-btn play-pause-btn ${!canControlPlayback ? 'locked-btn' : ''}`}
                   onClick={togglePlay}
                   aria-label={isPlaying ? 'Pause' : 'Play'}
@@ -1116,6 +1811,7 @@ export default function VideoPlayer({
                 </button>
 
                 <button
+                  type="button"
                   className={`ctrl-btn ${!canControlPlayback ? 'disabled' : ''}`}
                   onClick={() => handleRelativeSeek(-5)}
                   title={canControlPlayback ? 'Rewind 5 seconds (-5 <<<)' : 'Rewind locked to Host'}
@@ -1125,6 +1821,7 @@ export default function VideoPlayer({
                 </button>
 
                 <button
+                  type="button"
                   className={`ctrl-btn ${!canControlPlayback ? 'disabled' : ''}`}
                   onClick={() => handleRelativeSeek(5)}
                   title={canControlPlayback ? 'Forward 5 seconds (>>> +5)' : 'Forward locked to Host'}
@@ -1134,7 +1831,7 @@ export default function VideoPlayer({
                 </button>
 
                 <div className="volume-container">
-                  <button className="ctrl-btn" onClick={toggleMute} title="Mute/Unmute (M)">
+                  <button type="button" className="ctrl-btn" onClick={toggleMute} title="Mute/Unmute (M)">
                     {isMuted || volume === 0 ? (
                       <VolumeX size={18} />
                     ) : volume < 0.5 ? (
@@ -1151,9 +1848,7 @@ export default function VideoPlayer({
                     value={isMuted ? 0 : volume}
                     onChange={handleVolumeChange}
                     className="volume-slider"
-                    style={{
-                      '--volume-percent': `${isMuted ? 0 : Math.round(volume * 100)}%`
-                    }}
+                    style={{ '--volume-percent': `${isMuted ? 0 : Math.round(volume * 100)}%` }}
                     aria-label="Volume"
                   />
                 </div>
@@ -1166,61 +1861,90 @@ export default function VideoPlayer({
               </div>
 
               <div className="controls-right">
-                {/* Audio Settings & Multiple Tracks Popover Menu */}
-                {mkvData?.audioTracks && mkvData.audioTracks.length > 0 && (
-                  <div className="track-menu-wrapper">
-                    <button
-                      className={`ctrl-btn ${showAudioMenu || (mkvData.audioTracks.length > 1) ? 'active' : ''}`}
-                      onClick={() => setShowAudioMenu(!showAudioMenu)}
-                      title="Audio Settings & Multiple Tracks"
-                    >
-                      <Headphones size={17} />
-                      {mkvData.audioTracks.length > 1 && (
-                        <span className="ctrl-badge">{mkvData.audioTracks.length}</span>
-                      )}
-                    </button>
-
-                    {showAudioMenu && (
-                      <div className="track-popover-menu audio-popover">
-                        <div className="track-popover-header">
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            <Headphones size={15} color="#ff2a6d" />
-                            <strong>Audio Settings & Tracks</strong>
-                          </div>
-                          <button className="track-popover-close" onClick={() => setShowAudioMenu(false)}>✕</button>
-                        </div>
-
-                        <div className="track-popover-list">
-                          {mkvData.audioTracks.map((track, idx) => (
-                            <button
-                              key={track.uid || idx}
-                              className={`track-option-item ${selectedAudioTrackIndex === idx ? 'selected' : ''}`}
-                              onClick={() => handleSelectAudioTrack(idx)}
-                            >
-                              <div className="track-option-left">
-                                <span className={`track-radio ${selectedAudioTrackIndex === idx ? 'checked' : ''}`} />
-                                <div className="track-option-text">
-                                  <div className="track-option-title">
-                                    {track.name}
-                                    {track.isDefault && <span className="track-tag default">Default</span>}
-                                  </div>
-                                  <div className="track-option-meta">
-                                    {track.codecName} • {track.channelString} • {track.samplingFrequency ? `${Math.round(track.samplingFrequency / 1000)}kHz` : ''}
-                                  </div>
-                                </div>
-                              </div>
-                              {selectedAudioTrackIndex === idx && <Check size={16} color="#ff2a6d" />}
-                            </button>
-                          ))}
-                        </div>
-
-                        <div className="track-popover-footer">
-                          <span>Select audio track to switch stream</span>
-                        </div>
-                      </div>
+                {/* VLC Audio Track & WASM Decoder Menu */}
+                <div className="track-menu-wrapper">
+                  <button
+                    type="button"
+                    className={`ctrl-btn ${activeMenu === 'audio' || audioEngineMode === 'vlc-wasm' || (mediaInfo?.audioTracks?.length > 1) ? 'active' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setActiveMenu((prev) => (prev === 'audio' ? null : 'audio'));
+                    }}
+                    title="VLC Audio Tracks & Universal Codec Engine (B)"
+                  >
+                    <Headphones size={17} />
+                    {(mediaInfo?.audioTracks?.length || 0) > 1 && (
+                      <span className="ctrl-badge">{mediaInfo.audioTracks.length}</span>
                     )}
-                  </div>
-                )}
+                  </button>
+
+                  {activeMenu === 'audio' && (
+                    <VlcAudioMenu
+                      audioTracks={mediaInfo?.audioTracks || []}
+                      selectedAudioIndex={selectedAudioTrackIndex}
+                      onSelectAudioTrack={handleSelectAudioTrack}
+                      audioEngineMode={audioEngineMode}
+                      onToggleAudioEngineMode={handleToggleAudioEngineMode}
+                      audioGain={audioGain}
+                      onChangeAudioGain={setAudioGain}
+                      isAudioDecoding={isAudioDecoding}
+                      onClose={() => setActiveMenu(null)}
+                    />
+                  )}
+                </div>
+
+                {/* VLC Subtitle (MKV + Local Import) Menu */}
+                <div className="track-menu-wrapper">
+                  <button
+                    type="button"
+                    className={`ctrl-btn ${activeMenu === 'subtitle' || activeSubtitleId !== 'off' ? 'active' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setActiveMenu((prev) => (prev === 'subtitle' ? null : 'subtitle'));
+                    }}
+                    title="VLC Subtitles — Load MKV Embedded or Import Local (V)"
+                  >
+                    <Subtitles size={17} />
+                    {totalSubCount > 0 && (
+                      <span className="ctrl-badge">{totalSubCount}</span>
+                    )}
+                  </button>
+
+                  {activeMenu === 'subtitle' && (
+                    <VlcSubtitleMenu
+                      embeddedTracks={mediaInfo?.subtitleTracks || []}
+                      importedTracks={importedSubtitles}
+                      activeSubtitleId={activeSubtitleId}
+                      loadingTrackKey={subLoadProgress.key}
+                      loadProgress={subLoadProgress.progress}
+                      onSelectEmbeddedTrack={(idx) => handleSelectEmbeddedSubtitle(idx)}
+                      onSelectImportedTrack={(id) => {
+                        const sub = importedSubtitles.find((s) => s.id === id);
+                        if (sub) {
+                          setActiveSubtitleId(`loc:${sub.id}`);
+                          setActiveSubtitleCues(sub.cues);
+                          setActiveMenu(null);
+                          if (onShowToast) onShowToast(`💬 Subtitles: ${sub.name}`);
+                        }
+                      }}
+                      onDisableSubtitles={() => {
+                        setActiveSubtitleId('off');
+                        setActiveSubtitleCues([]);
+                        setActiveMenu(null);
+                      }}
+                      onTriggerImportLocal={triggerOpenSubtitlePicker}
+                      subtitleDelayMs={subtitleDelayMs}
+                      onChangeDelayMs={setSubtitleDelayMs}
+                      subtitleStyle={subtitleStyle}
+                      onChangeSubtitleStyle={setSubtitleStyle}
+                      onResetSubtitleStyle={() => {
+                        setSubtitleStyle(DEFAULT_SUBTITLE_STYLE);
+                        if (onShowToast) onShowToast('Reset subtitle style to defaults');
+                      }}
+                      onClose={() => setActiveMenu(null)}
+                    />
+                  )}
+                </div>
 
                 {/* Ambient glow toggle */}
                 <button
@@ -1237,7 +1961,7 @@ export default function VideoPlayer({
                   type="button"
                   className={`ctrl-btn ${isFullscreen ? 'active' : ''}`}
                   onClick={toggleFullscreen}
-                  title={isFullscreen ? "Exit Fullscreen (F / Esc)" : "Fullscreen (F)"}
+                  title={isFullscreen ? 'Exit Fullscreen (F / Esc)' : 'Fullscreen (F)'}
                 >
                   {isFullscreen ? <Minimize size={18} /> : <Maximize size={18} />}
                 </button>
