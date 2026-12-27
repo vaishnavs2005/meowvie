@@ -25,7 +25,10 @@ function RemoteAudio({ stream, userId }) {
     const el = audioRef.current;
     if (!el || !stream) return;
 
-    el.srcObject = stream;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    el.muted = false;
     el.volume = 1.0;
 
     const playStream = () => {
@@ -48,7 +51,22 @@ function RemoteAudio({ stream, userId }) {
       }
     };
 
+    const handleTrackUnmute = () => {
+      if (el.paused) playStream();
+    };
+    stream.getAudioTracks().forEach((t) => {
+      t.addEventListener('unmute', handleTrackUnmute);
+    });
+    stream.addEventListener('addtrack', playStream);
+
     playStream();
+
+    return () => {
+      stream.getAudioTracks().forEach((t) => {
+        t.removeEventListener('unmute', handleTrackUnmute);
+      });
+      stream.removeEventListener('addtrack', playStream);
+    };
   }, [stream, userId]);
 
   return <audio ref={audioRef} autoPlay playsInline style={{ position: 'fixed', top: -9999, left: -9999, width: 1, height: 1, opacity: 0.001, pointerEvents: 'none' }} />;
@@ -455,7 +473,7 @@ export default function App() {
               if (!syncEngine.localAudioStream) {
                 await syncEngine.acquireLocalMedia();
               }
-              const ok = syncEngine.setMicEnabled(true);
+              const ok = await syncEngine.setMicEnabled(true);
               if (ok) {
                 setActiveSpeakers(prev => new Set([...prev, 'local']));
                 setIsOpenMicActive(true);

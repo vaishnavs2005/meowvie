@@ -207,6 +207,7 @@ export default function VideoPlayer({
   const isDirectHoverTopRef = useRef(false);
   const isDirectHoverBottomRef = useRef(false);
   const isApplyingRemote = useRef(false);
+  const autoMutedByPolicyRef = useRef(false);
 
   // Connect VLC Audio Engine decoding status + live video clock + cleanup
   useEffect(() => {
@@ -238,6 +239,40 @@ export default function VideoPlayer({
       }
     }
   }, [volume, audioGain, isMuted, audioEngineMode, videoRef]);
+
+  // Recover film AudioContext & autoplay-muted audio on user gesture or call device switches
+  useEffect(() => {
+    if (!videoSrc) return;
+    const recoverFilmAudio = () => {
+      const video = videoRef.current;
+      if (!video) return;
+
+      if (autoMutedByPolicyRef.current) {
+        autoMutedByPolicyRef.current = false;
+        setIsMuted(false);
+        video.muted = (audioEngineMode === 'vlc-wasm');
+        if (onShowToast) onShowToast('🔊 Film audio restored');
+      }
+
+      if (audioEngineMode === 'vlc-wasm') {
+        const eng = vlcAudioEngineRef.current;
+        eng.ensureResumed().then(() => {
+          if (!video.paused && eng.enabled && eng.activeSources.size === 0 && !eng.isPumping) {
+            eng.startAt(video.currentTime, video.playbackRate);
+          }
+        });
+      }
+    };
+
+    window.addEventListener('pointerdown', recoverFilmAudio, { passive: true });
+    window.addEventListener('keydown', recoverFilmAudio, { passive: true });
+    window.addEventListener('touchstart', recoverFilmAudio, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', recoverFilmAudio);
+      window.removeEventListener('keydown', recoverFilmAudio);
+      window.removeEventListener('touchstart', recoverFilmAudio);
+    };
+  }, [videoSrc, audioEngineMode, videoRef, onShowToast]);
 
   // Silent native audio safety net: detect if Chromium silently dropped unsupported audio (e.g. unknown MKV/MP4 codec)
   useEffect(() => {
@@ -1086,6 +1121,7 @@ export default function VideoPlayer({
   // Volume & Mute
   const handleVolumeChange = (e) => {
     const val = parseFloat(e.target.value);
+    autoMutedByPolicyRef.current = false;
     setVolume(val);
     const muted = val === 0;
     setIsMuted(muted);
@@ -1094,6 +1130,7 @@ export default function VideoPlayer({
 
   const toggleMute = useCallback(() => {
     const newMuted = !isMuted;
+    autoMutedByPolicyRef.current = false;
     setIsMuted(newMuted);
     let targetVol = volume;
     if (!newMuted && volume === 0) {
@@ -1104,6 +1141,7 @@ export default function VideoPlayer({
   }, [isMuted, volume, triggerVolumeOverlay]);
 
   const adjustVolume = useCallback((delta) => {
+    autoMutedByPolicyRef.current = false;
     setVolume((prevVol) => {
       const current = isMuted ? 0 : prevVol;
       let newVol = Math.round((current + delta) * 100) / 100;
@@ -1202,10 +1240,11 @@ export default function VideoPlayer({
         .catch((err) => {
           console.warn('Remote play blocked by browser:', err);
           if (err.name === 'NotAllowedError') {
+            autoMutedByPolicyRef.current = true;
             video.muted = true;
             setIsMuted(true);
             video.play().then(() => setIsPlaying(true)).catch(() => { });
-            if (onShowToast) onShowToast('🔇 Partner started playback (click unmute to enable audio)');
+            if (onShowToast) onShowToast('🔇 Autoplay muted by browser — click anywhere to restore film audio');
           }
         });
     } else if (remoteAction.type === 'pause') {

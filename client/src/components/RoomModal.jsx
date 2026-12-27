@@ -87,8 +87,8 @@ export default function RoomModal({
         {/* Hero Section */}
         <div className="landing-hero">
           {/* Logo & Brand Wordmark */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '14px', marginBottom: '8px' }}>
-            <div className="brand-logo brand-logo-landing" style={{ width: '64px', height: '64px' }}>
+          <div className="landing-brand-row">
+            <div className="brand-logo brand-logo-landing">
               <img src={logoImg} alt="Meowvie Logo" className="brand-logo-img" />
             </div>
             {/* ── Wordmark Title & Stamped Ticket Badge ── */}
@@ -97,13 +97,6 @@ export default function RoomModal({
                 src={titleImg}
                 alt="Meowvie"
                 className="brand-title-img-landing"
-                style={{
-                  height: '60px',
-                  width: 'auto',
-                  objectFit: 'contain',
-                  filter: 'drop-shadow(3px 3px 0px #1A1A1A)',
-                  display: 'block',
-                }}
               />
 
               {/* ── Stamped & Tilted Ticket Badge ── */}
@@ -111,16 +104,6 @@ export default function RoomModal({
                 src={rtitleImg}
                 alt="Watch Party"
                 className="landing-ticket-img"
-                style={{
-                  height: '42px',
-                  width: 'auto',
-                  objectFit: 'contain',
-                  filter: 'drop-shadow(3px 3px 0px #1A1A1A)',
-                  display: 'block',
-                  transform: 'rotate(-6.5deg)',
-                  marginLeft: '-16px',
-                  transformOrigin: 'center center',
-                }}
               />
             </div>
           </div>

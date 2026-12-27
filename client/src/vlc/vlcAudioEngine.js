@@ -48,6 +48,13 @@ export class VlcAudioEngine {
     this.inFlightDecodes = new Map();
 
     this.onStateChange = null;
+    this._recoveringCtx = false;
+    this._boundDeviceChange = () => {
+      this.handleAudioDeviceChange();
+    };
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', this._boundDeviceChange);
+    }
   }
 
   setLiveVideoTimeProvider(fn) {
@@ -55,28 +62,85 @@ export class VlcAudioEngine {
   }
 
   ensureContext() {
-    if (!this.ctx) {
+    if (!this.ctx || this.ctx.state === 'closed') {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return null;
-      this.ctx = new AudioCtx({ sampleRate: SAMPLE_RATE });
+      const ctx = new AudioCtx({ sampleRate: SAMPLE_RATE });
+      this.ctx = ctx;
 
-      this.compressorNode = this.ctx.createDynamicsCompressor();
-      this.compressorNode.threshold.setValueAtTime(-3, this.ctx.currentTime);
-      this.compressorNode.knee.setValueAtTime(12, this.ctx.currentTime);
-      this.compressorNode.ratio.setValueAtTime(8, this.ctx.currentTime);
-      this.compressorNode.attack.setValueAtTime(0.003, this.ctx.currentTime);
-      this.compressorNode.release.setValueAtTime(0.15, this.ctx.currentTime);
+      this.compressorNode = ctx.createDynamicsCompressor();
+      this.compressorNode.threshold.setValueAtTime(-3, ctx.currentTime);
+      this.compressorNode.knee.setValueAtTime(12, ctx.currentTime);
+      this.compressorNode.ratio.setValueAtTime(8, ctx.currentTime);
+      this.compressorNode.attack.setValueAtTime(0.003, ctx.currentTime);
+      this.compressorNode.release.setValueAtTime(0.15, ctx.currentTime);
 
-      this.gainNode = this.ctx.createGain();
+      this.gainNode = ctx.createGain();
       this.applyGain();
 
       this.gainNode.connect(this.compressorNode);
-      this.compressorNode.connect(this.ctx.destination);
+      this.compressorNode.connect(ctx.destination);
+
+      ctx.onstatechange = () => {
+        if (this.ctx !== ctx) return;
+        if ((ctx.state === 'suspended' || ctx.state === 'interrupted') && this.enabled && this.isPlaying) {
+          ctx.resume().catch(() => {});
+        }
+      };
     }
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  async ensureResumed() {
+    const ctx = this.ensureContext();
+    if (!ctx) return null;
+    if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+      try {
+        await ctx.resume();
+      } catch (_) {}
+    }
+    return ctx;
+  }
+
+  async handleAudioDeviceChange() {
+    if (!this.enabled || !this.ctx || this._recoveringCtx) return;
+    this._recoveringCtx = true;
+    try {
+      const wasPlaying = this.isPlaying;
+      const resumeSec = this.getLiveVideoTime ? this.getLiveVideoTime() : this.getEstimatedMediaTime();
+
+      if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
+        await this.ctx.resume().catch(() => {});
+      }
+
+      // Rebuild AudioContext cleanly on hardware route switch (e.g. Bluetooth/mic activation) while keeping decoded PCM in cache!
+      if (this.ctx.state !== 'running') {
+        this.generation++;
+        this.stopAllSources();
+        this.isPumping = false;
+        this.awaitingSeekDecode = false;
+        for (const entry of this.chunkCache.values()) {
+          entry.audioBuffer = null;
+        }
+        try {
+          await this.ctx.close();
+        } catch (_) {}
+        this.ctx = null;
+        this.gainNode = null;
+        this.compressorNode = null;
+        await this.ensureResumed();
+        if (wasPlaying) {
+          await this.startAt(resumeSec, 1.0);
+        }
+      } else if (wasPlaying && this.activeSources.size === 0 && !this.isPumping) {
+        await this.startAt(resumeSec, 1.0);
+      }
+    } finally {
+      this._recoveringCtx = false;
+    }
   }
 
   applyGain() {
@@ -244,7 +308,7 @@ export class VlcAudioEngine {
    */
   async startAt(mediaTimeSec, playbackRate = 1.0) {
     if (!this.enabled || !this.file) return;
-    const ctx = this.ensureContext();
+    const ctx = await this.ensureResumed();
     if (!ctx) return;
 
     const targetStart = Math.max(0, mediaTimeSec + this.audioDelaySec);
@@ -409,6 +473,16 @@ export class VlcAudioEngine {
       return;
     }
 
+    if (this.ctx && (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted')) {
+      this.ctx.resume().catch(() => {});
+    }
+
+    // Recovery watchdog: if audio pipeline stalled silently with no active sources, restart cleanly
+    if (this.activeSources.size === 0 && !this.isPumping && !this.awaitingSeekDecode) {
+      this.startAt(videoCurrentTime, playbackRate);
+      return;
+    }
+
     const expected = videoCurrentTime + this.audioDelaySec;
 
     // Never cancel an active cold-seek decode while it's finishing unless user jumped far away (> 1.5s)
@@ -445,6 +519,9 @@ export class VlcAudioEngine {
     this.pause();
     this.chunkCache.clear();
     this.inFlightDecodes.clear();
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.removeEventListener && this._boundDeviceChange) {
+      navigator.mediaDevices.removeEventListener('devicechange', this._boundDeviceChange);
+    }
     if (this.ctx && this.ctx.state !== 'closed') {
       this.ctx.close().catch(() => {});
       this.ctx = null;

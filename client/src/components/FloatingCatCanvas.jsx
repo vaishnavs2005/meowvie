@@ -4,6 +4,36 @@ import { getPreloadedCatImages, NUM_UNIQUE_CATS } from '../services/assetPreload
 const COPIES_PER_CAT = 2; // Each head duplicated twice = 24 cats in total
 const TOTAL_CATS = NUM_UNIQUE_CATS * COPIES_PER_CAT;
 
+/**
+ * Bake each cat head + crisp die-cut shadow once onto an offscreen canvas sprite
+ * so 60-120fps drawing uses pure hardware-accelerated blits without per-frame shadowBlur passes.
+ */
+function bakeCatSprite(img, radius, dpr, highlighted = false) {
+  if (!img || !img.complete || img.naturalWidth === 0) return null;
+  const pad = Math.ceil(12 * dpr);
+  const size = Math.ceil(radius * 2);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(size * dpr) + pad * 2;
+  canvas.height = Math.ceil(size * dpr) + pad * 2;
+
+  const sctx = canvas.getContext('2d');
+  sctx.save();
+  sctx.scale(dpr, dpr);
+  const origin = pad / dpr;
+  sctx.shadowColor = highlighted ? 'rgba(232, 64, 44, 0.45)' : 'rgba(26, 26, 26, 0.28)';
+  sctx.shadowBlur = highlighted ? 4 : 0;
+  sctx.shadowOffsetX = highlighted ? 5 : 2.5;
+  sctx.shadowOffsetY = highlighted ? 7 : 3.5;
+  sctx.drawImage(img, origin, origin, size, size);
+  sctx.restore();
+
+  return {
+    canvas,
+    logicalSize: size + (pad * 2) / dpr,
+    offset: size / 2 + pad / dpr,
+  };
+}
+
 export default function FloatingCatCanvas({ paused = false }) {
   const canvasRef = useRef(null);
   const pausedRef = useRef(paused);
@@ -16,16 +46,91 @@ export default function FloatingCatCanvas({ paused = false }) {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: true });
     let animationFrameId;
-    let width = (canvas.width = window.innerWidth);
-    let height = (canvas.height = window.innerHeight);
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let width = window.innerWidth;
+    let height = window.innerHeight;
+
+    const syncCanvasBackingStore = () => {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = window.innerWidth;
+      height = window.innerHeight;
+      canvas.width = Math.max(1, Math.round(width * dpr));
+      canvas.height = Math.max(1, Math.round(height * dpr));
+    };
+    syncCanvasBackingStore();
+
+    // Monitor-anchored virtual stage dimensions (centered at world origin 0,0)
+    // Cats live permanently in world space so moving/resizing/maximizing NEVER reshuffles them.
+    const scrW = typeof window.screen?.availWidth === 'number' && window.screen.availWidth > 0
+      ? window.screen.availWidth
+      : 1440;
+    const scrH = typeof window.screen?.availHeight === 'number' && window.screen.availHeight > 0
+      ? window.screen.availHeight
+      : 900;
+    const BASE_STAGE_W = Math.max(width, Math.min(1920, scrW));
+    const BASE_STAGE_H = Math.max(height, Math.min(1080, scrH));
+    const BASE_HALF_W = BASE_STAGE_W / 2;
+    const BASE_HALF_H = BASE_STAGE_H / 2;
 
     // Obtain preloaded and decoded cat images
     const images = getPreloadedCatImages();
 
-    // Particle sparks for collisions
-    let sparks = [];
+    // Pre-baked sprites per cat (normal + highlighted)
+    const spriteCache = new Map();
+    const getSprite = (cat, highlighted) => {
+      if (!cat.img || !cat.img.complete || cat.img.naturalWidth === 0) return null;
+      const key = `${cat.imgIdx}:${cat.radius}:${highlighted ? 1 : 0}:${dpr}`;
+      if (!spriteCache.has(key)) {
+        const baked = bakeCatSprite(cat.img, cat.radius, dpr, highlighted);
+        if (baked) spriteCache.set(key, baked);
+      }
+      return spriteCache.get(key) || null;
+    };
+
+    // Cached exclusion boxes in WORLD coordinates (relative to viewport center)
+    // Updated ONLY via ResizeObserver/resize events — zero getBoundingClientRect() inside rAF!
+    let worldBlockedZones = [];
+    let currentCenterHalfSpanX = 270;
+
+    function measureBlockedZones() {
+      const vwHalf = width / 2;
+      const vhHalf = height / 2;
+      const cardEl = document.querySelector('.landing-order-card');
+      const heroEl = document.querySelector('.landing-hero');
+      const zones = [];
+      let maxHalfX = 240;
+
+      const addBox = (el, padX, padY) => {
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return;
+        const left = r.left - vwHalf - padX;
+        const right = r.right - vwHalf + padX;
+        const top = r.top - vhHalf - padY;
+        const bottom = r.bottom - vhHalf + padY;
+        zones.push({
+          left,
+          right,
+          top,
+          bottom,
+          cx: (left + right) / 2,
+          cy: (top + bottom) / 2,
+        });
+        maxHalfX = Math.max(maxHalfX, Math.abs(left), Math.abs(right));
+      };
+
+      addBox(cardEl, 32, 22);
+      addBox(heroEl, 32, 20);
+      worldBlockedZones = zones;
+      currentCenterHalfSpanX = Math.min(maxHalfX, Math.max(260, BASE_HALF_W - 190));
+    }
+    measureBlockedZones();
+
+    // Particle sparks & click shockwaves (world coordinates)
+    const sparks = [];
+    const shockwaves = [];
 
     function addSparks(x, y, count = 4) {
       const colors = ['#E8402C', '#E5A93C', '#2A7B62', '#1A1A1A', '#FFFDF7'];
@@ -47,21 +152,20 @@ export default function FloatingCatCanvas({ paused = false }) {
       }
     }
 
-    // Shockwaves on clicks
-    let shockwaves = [];
-
-    // Initialize 24 cats
+    // Initialize 24 cats in fixed world coordinates
     const cats = [];
-    const sizes = [42, 46, 48, 52, 54, 58]; // Crisp sticker sizes
-
+    const sizes = [42, 46, 48, 52, 54, 58];
     for (let i = 0; i < TOTAL_CATS; i++) {
       const radius = (sizes[i % sizes.length] || 48) / 2;
-
       cats.push({
         id: i,
-        img: null, // Assigned dynamically in computeHomePositions to maximize duplicate separation
+        imgIdx: 0,
+        img: null,
+        wing: 'left',
         x: 0,
         y: 0,
+        baseHomeX: 0,
+        baseHomeY: 0,
         homeX: 0,
         homeY: 0,
         radius,
@@ -91,116 +195,92 @@ export default function FloatingCatCanvas({ paused = false }) {
       });
     }
 
-    // Function to compute 24 randomly scattered, organic, non-uniform positions across the screen
-    // filling the space naturally towards the edges while giving breathing room to the center card
-    function computeHomePositions(snapToHome = false) {
-      const cardEl = document.querySelector('.landing-order-card');
-      let centerLeft = width * 0.34;
-      let centerRight = width * 0.66;
+    // Deterministic rescale of existing world home anchors ONLY if viewport exceeds base stage
+    // (e.g. moving window to a larger external display) — zero random reshuffling!
+    function applyViewportScaleToHomes() {
+      const marginX = Math.max(95, Math.min(130, Math.round(BASE_STAGE_W * 0.075)));
+      const marginY = Math.max(85, Math.min(115, Math.round(BASE_STAGE_H * 0.11)));
 
-      if (cardEl) {
-        const cr = cardEl.getBoundingClientRect();
-        centerLeft = cr.left;
-        centerRight = cr.right;
+      const activeHalfW = Math.max(BASE_HALF_W, width / 2);
+      const activeHalfH = Math.max(BASE_HALF_H, height / 2);
+
+      const baseWingAvailX = Math.max(120, (BASE_HALF_W - marginX) - currentCenterHalfSpanX);
+      const activeWingAvailX = Math.max(120, (activeHalfW - marginX) - currentCenterHalfSpanX);
+      const scaleX = activeWingAvailX / baseWingAvailX;
+      const scaleY = (activeHalfH - marginY) / Math.max(120, BASE_HALF_H - marginY);
+
+      for (const cat of cats) {
+        const sign = cat.baseHomeX < 0 ? -1 : 1;
+        const distFromCenterClear = Math.max(0, Math.abs(cat.baseHomeX) - currentCenterHalfSpanX);
+        cat.homeX = sign * (currentCenterHalfSpanX + distFromCenterClear * scaleX);
+        cat.homeY = cat.baseHomeY * scaleY;
       }
+    }
 
-      // Generous edge margins so cats never touch or clip the screen edges
-      const safeMarginX = Math.max(95, Math.min(130, Math.round(width * 0.075)));
-      const safeMarginY = Math.max(85, Math.min(115, Math.round(height * 0.11)));
-      const wingTop = safeMarginY;
-      const wingBottom = height - safeMarginY;
+    // Compute world-space scattered positions ONCE at load
+    function initWorldPositions() {
+      measureBlockedZones();
 
-      // Define Left Wing and Right Wing arenas (keeping comfortable distance from screen edges)
-      const leftWingLeft = safeMarginX;
-      const leftWingRight = Math.max(leftWingLeft + 120, centerLeft - 32);
+      const marginX = Math.max(95, Math.min(130, Math.round(BASE_STAGE_W * 0.075)));
+      const marginY = Math.max(85, Math.min(115, Math.round(BASE_STAGE_H * 0.11)));
 
-      const rightWingLeft = Math.min(width - safeMarginX - 120, centerRight + 32);
-      const rightWingRight = width - safeMarginX;
+      const wingTop = -BASE_HALF_H + marginY;
+      const wingBottom = BASE_HALF_H - marginY;
 
-      // Card bounding box (to ensure cats never block inputs or buttons)
-      const cardBox = cardEl ? cardEl.getBoundingClientRect() : null;
+      const leftWingLeft = -BASE_HALF_W + marginX;
+      const leftWingRight = Math.max(leftWingLeft + 140, -currentCenterHalfSpanX - 18);
 
-      // Generate scattered random positions using Mitchell's Best-Candidate algorithm
-      // with blue-noise organic distribution: no rigid columns, no uniform gaps!
-      function generateScatteredPoints(minX, maxX, minY, maxY, count, wingName) {
+      const rightWingRight = BASE_HALF_W - marginX;
+      const rightWingLeft = Math.min(rightWingRight - 140, currentCenterHalfSpanX + 18);
+
+      function generateWingPoints(minX, maxX, count, wingName) {
         const points = [];
-
-        // First point: fully random inside wing
         points.push({
           x: minX + Math.random() * (maxX - minX),
-          y: minY + Math.random() * (maxY - minY),
+          y: wingTop + Math.random() * (wingBottom - wingTop),
           wing: wingName,
           radius: 24,
         });
 
         while (points.length < count) {
-          let bestCandidate = null;
-          let maxScoredDist = -1;
-          const candidateAttempts = 40;
+          let best = null;
+          let maxScore = -1;
+          for (let a = 0; a < 42; a++) {
+            const cx = minX + Math.random() * (maxX - minX);
+            const cy = wingTop + Math.random() * (wingBottom - wingTop);
 
-          for (let a = 0; a < candidateAttempts; a++) {
-            const cand = {
-              x: minX + Math.random() * (maxX - minX),
-              y: minY + Math.random() * (maxY - minY),
-              wing: wingName,
-              radius: 24,
-            };
-
-            // Avoid center card boundary with buffer
-            if (cardBox) {
-              const insideCard = (
-                cand.x >= cardBox.left - 24 &&
-                cand.x <= cardBox.right + 24 &&
-                cand.y >= cardBox.top - 20 &&
-                cand.y <= cardBox.bottom + 20
-              );
-              if (insideCard) continue;
-            }
-
-            // Find closest existing point
             let minDist = Infinity;
             for (const p of points) {
-              const d = Math.hypot(cand.x - p.x, cand.y - p.y);
+              const d = Math.hypot(cx - p.x, cy - p.y);
               if (d < minDist) minDist = d;
             }
-
-            // Jittered distance scoring creates natural organic spacing (not uniform!)
-            const scoredDist = minDist * (0.75 + Math.random() * 0.5);
-            if (scoredDist > maxScoredDist) {
-              maxScoredDist = scoredDist;
-              bestCandidate = cand;
+            const score = minDist * (0.75 + Math.random() * 0.5);
+            if (score > maxScore) {
+              maxScore = score;
+              best = { x: cx, y: cy, wing: wingName, radius: 24 };
             }
           }
-
-          if (bestCandidate) {
-            points.push(bestCandidate);
-          } else {
-            // Fallback random
-            points.push({
-              x: minX + Math.random() * (maxX - minX),
-              y: minY + Math.random() * (maxY - minY),
-              wing: wingName,
-              radius: 24,
-            });
-          }
+          points.push(best || {
+            x: minX + Math.random() * (maxX - minX),
+            y: wingTop + Math.random() * (wingBottom - wingTop),
+            wing: wingName,
+            radius: 24,
+          });
         }
         return points;
       }
 
-      // Generate 12 scattered points for Left Wing, 12 for Right Wing
-      const leftPositions = generateScatteredPoints(leftWingLeft, leftWingRight, wingTop, wingBottom, 12, 'left');
-      const rightPositions = generateScatteredPoints(rightWingLeft, rightWingRight, wingTop, wingBottom, 12, 'right');
-      const positions = [...leftPositions, ...rightPositions];
+      const positions = [
+        ...generateWingPoints(leftWingLeft, leftWingRight, 12, 'left'),
+        ...generateWingPoints(rightWingLeft, rightWingRight, 12, 'right'),
+      ];
 
-      // Assign radii from cat specs
       positions.forEach((p, idx) => {
         p.radius = cats[idx]?.radius || 24;
       });
 
-      // Gentle relaxation to prevent any accidental overlapping (min separation buffer ~16px)
-      // while preserving the completely random, non-uniform scattered look!
-      const iterations = 20;
-      for (let iter = 0; iter < iterations; iter++) {
+      // Gentle collision relaxation keeping organic spread without overlaps
+      for (let iter = 0; iter < 20; iter++) {
         for (let i = 0; i < positions.length; i++) {
           for (let j = i + 1; j < positions.length; j++) {
             const p1 = positions[i];
@@ -210,7 +290,7 @@ export default function FloatingCatCanvas({ paused = false }) {
             const dx = p2.x - p1.x;
             const dy = p2.y - p1.y;
             const dist = Math.hypot(dx, dy);
-            const minDist = p1.radius + p2.radius + 16; // Minimum separation, NOT uniform gap
+            const minDist = p1.radius + p2.radius + 16;
 
             if (dist < minDist && dist > 0) {
               const overlap = (minDist - dist) * 0.5;
@@ -224,7 +304,6 @@ export default function FloatingCatCanvas({ paused = false }) {
           }
         }
 
-        // Clamp inside wings
         for (const p of positions) {
           if (p.wing === 'left') {
             p.x = Math.max(leftWingLeft, Math.min(leftWingRight, p.x));
@@ -235,51 +314,40 @@ export default function FloatingCatCanvas({ paused = false }) {
         }
       }
 
-      // Duplicate Separation: 12 unique images
-      // Copy 1 is in Left Wing, Copy 2 is in Right Wing
-      // Permuted so the same cat isn't in corresponding locations on left vs right
       const rightPermutation = [7, 2, 9, 4, 11, 0, 6, 1, 8, 3, 10, 5];
-
       for (let imgIdx = 0; imgIdx < NUM_UNIQUE_CATS; imgIdx++) {
         const p1 = positions[imgIdx];
         const p2 = positions[12 + (rightPermutation[imgIdx] % 12)];
 
-        const cat1 = cats[2 * imgIdx];
-        cat1.img = images[imgIdx];
-        cat1.homeX = p1.x;
-        cat1.homeY = p1.y;
+        const assignCat = (cat, pt, delayOffset) => {
+          cat.imgIdx = imgIdx;
+          cat.img = images[imgIdx];
+          cat.wing = pt.wing;
+          cat.baseHomeX = pt.x;
+          cat.baseHomeY = pt.y;
+          cat.homeX = pt.x;
+          cat.homeY = pt.y;
+          cat.x = pt.x;
+          cat.y = pt.y;
+          cat.vx = 0;
+          cat.vy = 0;
+          cat.popScale = 0;
+          cat.popScaleV = 0;
+          cat.popDelay = imgIdx * 32 + delayOffset + Math.random() * 12;
+          cat.isPopping = false;
+          cat.hasPopped = false;
+          cat.sparksSpawned = false;
+          cat.currentScale = 0;
+        };
 
-        const cat2 = cats[2 * imgIdx + 1];
-        cat2.img = images[imgIdx];
-        cat2.homeX = p2.x;
-        cat2.homeY = p2.y;
+        assignCat(cats[2 * imgIdx], p1, 0);
+        assignCat(cats[2 * imgIdx + 1], p2, 18);
+      }
 
-        if (snapToHome) {
-          // On page load: cats pop in place (no falling from above)
-          cat1.x = p1.x;
-          cat1.y = p1.y;
-          cat1.vx = 0;
-          cat1.vy = 0;
-          cat1.popScale = 0;
-          cat1.popScaleV = 0;
-          cat1.popDelay = imgIdx * 32 + Math.random() * 12;
-          cat1.isPopping = false;
-          cat1.hasPopped = false;
-          cat1.sparksSpawned = false;
-          cat1.currentScale = 0;
-
-          cat2.x = p2.x;
-          cat2.y = p2.y;
-          cat2.vx = 0;
-          cat2.vy = 0;
-          cat2.popScale = 0;
-          cat2.popScaleV = 0;
-          cat2.popDelay = imgIdx * 32 + 18 + Math.random() * 12;
-          cat2.isPopping = false;
-          cat2.hasPopped = false;
-          cat2.sparksSpawned = false;
-          cat2.currentScale = 0;
-        }
+      applyViewportScaleToHomes();
+      for (const cat of cats) {
+        cat.x = cat.homeX;
+        cat.y = cat.homeY;
       }
     }
 
@@ -288,8 +356,8 @@ export default function FloatingCatCanvas({ paused = false }) {
     const startEntrancePop = () => {
       if (popStarted) return;
       popStarted = true;
-      entranceStartTime = Date.now();
-      computeHomePositions(true);
+      entranceStartTime = performance.now();
+      initWorldPositions();
     };
 
     const allImagesReady = images.every((img) => img.complete && img.naturalWidth > 0);
@@ -305,16 +373,15 @@ export default function FloatingCatCanvas({ paused = false }) {
           }, { once: true });
         }
       });
-      // Safety fallback to guarantee pop starts even if an image fails
       setTimeout(startEntrancePop, 800);
     }
 
-    // Mouse tracking state
+    // Mouse state in WORLD coordinates (relative to viewport center)
     const mouse = {
-      x: -1000,
-      y: -1000,
-      prevX: -1000,
-      prevY: -1000,
+      x: -10000,
+      y: -10000,
+      prevX: -10000,
+      prevY: -10000,
       vx: 0,
       vy: 0,
       isDown: false,
@@ -322,42 +389,49 @@ export default function FloatingCatCanvas({ paused = false }) {
       active: false,
     };
 
-    const handlePointerMove = (e) => {
+    const toWorldCoords = (e) => {
       const rect = canvas.getBoundingClientRect();
-      const currentX = e.clientX - rect.left;
-      const currentY = e.clientY - rect.top;
+      return {
+        wx: e.clientX - rect.left - width / 2,
+        wy: e.clientY - rect.top - height / 2,
+      };
+    };
 
-      if (mouse.prevX !== -1000) {
-        mouse.vx = currentX - mouse.prevX;
-        mouse.vy = currentY - mouse.prevY;
+    const handlePointerMove = (e) => {
+      const { wx, wy } = toWorldCoords(e);
+
+      if (mouse.prevX !== -10000) {
+        mouse.vx = wx - mouse.prevX;
+        mouse.vy = wy - mouse.prevY;
       }
-      mouse.x = currentX;
-      mouse.y = currentY;
-      mouse.prevX = currentX;
-      mouse.prevY = currentY;
+      mouse.x = wx;
+      mouse.y = wy;
+      mouse.prevX = wx;
+      mouse.prevY = wy;
       mouse.active = true;
 
-      // Handle dragging: softly clamp inside cushioned boundaries so dragged cat never touches screen edge
       if (mouse.draggedCat) {
         const cat = mouse.draggedCat;
-        const targetX = currentX - cat.dragOffsetX;
-        const targetY = currentY - cat.dragOffsetY;
-        const wallPadX = Math.max(55, Math.min(85, Math.round(width * 0.05)));
-        const wallPadY = Math.max(50, Math.min(80, Math.round(height * 0.07)));
-        cat.x = Math.max(wallPadX + cat.radius, Math.min(width - wallPadX - cat.radius, targetX));
-        cat.y = Math.max(wallPadY + cat.radius, Math.min(height - wallPadY - cat.radius, targetY));
-        cat.history.push({ x: cat.x, y: cat.y, t: Date.now() });
+        const activeHalfW = Math.max(BASE_HALF_W, width / 2);
+        const activeHalfH = Math.max(BASE_HALF_H, height / 2);
+        const wallPadX = Math.max(55, Math.min(85, Math.round(activeHalfW * 0.1)));
+        const wallPadY = Math.max(50, Math.min(80, Math.round(activeHalfH * 0.14)));
+
+        const targetX = wx - cat.dragOffsetX;
+        const targetY = wy - cat.dragOffsetY;
+        cat.x = Math.max(-activeHalfW + wallPadX + cat.radius, Math.min(activeHalfW - wallPadX - cat.radius, targetX));
+        cat.y = Math.max(-activeHalfH + wallPadY + cat.radius, Math.min(activeHalfH - wallPadY - cat.radius, targetY));
+        cat.history.push({ x: cat.x, y: cat.y, t: performance.now() });
         if (cat.history.length > 5) cat.history.shift();
       }
 
-      // Check hover for any cat (generous hit radius)
       let anyHovered = false;
       for (const cat of cats) {
         if (cat.currentScale < 0.3) {
           cat.isHovered = false;
           continue;
         }
-        const d = Math.hypot(cat.x - currentX, cat.y - currentY);
+        const d = Math.hypot(cat.x - wx, cat.y - wy);
         const hitRadius = Math.max(38, cat.radius * 1.5);
         if (d <= hitRadius) {
           cat.isHovered = true;
@@ -367,29 +441,23 @@ export default function FloatingCatCanvas({ paused = false }) {
         }
       }
 
-      canvas.style.cursor = anyHovered || mouse.draggedCat ? 'grab' : 'default';
-      if (mouse.draggedCat) canvas.style.cursor = 'grabbing';
+      canvas.style.cursor = mouse.draggedCat ? 'grabbing' : (anyHovered ? 'grab' : 'default');
     };
 
     const handlePointerDown = (e) => {
-      // Don't intercept clicks inside actual form controls (inputs, buttons)
       const target = e.target;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'BUTTON' || target.closest('form') || target.closest('.landing-order-card'))) {
         return;
       }
 
-      const rect = canvas.getBoundingClientRect();
-      const cx = e.clientX - rect.left;
-      const cy = e.clientY - rect.top;
+      const { wx, wy } = toWorldCoords(e);
       mouse.isDown = true;
 
-      // Check if clicking a cat (generous hit radius)
       let clickedCat = null;
       let minD = Infinity;
-
       for (const cat of cats) {
         if (cat.currentScale < 0.3) continue;
-        const d = Math.hypot(cat.x - cx, cat.y - cy);
+        const d = Math.hypot(cat.x - wx, cat.y - wy);
         const hitRadius = Math.max(40, cat.radius * 1.55);
         if (d <= hitRadius && d < minD) {
           minD = d;
@@ -400,23 +468,22 @@ export default function FloatingCatCanvas({ paused = false }) {
       if (clickedCat) {
         mouse.draggedCat = clickedCat;
         clickedCat.isDragging = true;
-        clickedCat.dragOffsetX = cx - clickedCat.x;
-        clickedCat.dragOffsetY = cy - clickedCat.y;
+        clickedCat.dragOffsetX = wx - clickedCat.x;
+        clickedCat.dragOffsetY = wy - clickedCat.y;
         clickedCat.squish = 0.35;
-        clickedCat.history = [{ x: clickedCat.x, y: clickedCat.y, t: Date.now() }];
+        clickedCat.history = [{ x: clickedCat.x, y: clickedCat.y, t: performance.now() }];
         canvas.style.cursor = 'grabbing';
         addSparks(clickedCat.x, clickedCat.y, 6);
       } else {
-        // Shockwave blast from click
         shockwaves.push({
-          x: cx,
-          y: cy,
+          x: wx,
+          y: wy,
           r: 12,
           maxR: 220,
           strength: 22,
           alpha: 0.85,
         });
-        addSparks(cx, cy, 6);
+        addSparks(wx, wy, 6);
       }
     };
 
@@ -426,7 +493,6 @@ export default function FloatingCatCanvas({ paused = false }) {
         cat.isDragging = false;
         canvas.style.cursor = 'grab';
 
-        // Fling velocity from drag history
         if (cat.history.length >= 2) {
           const first = cat.history[0];
           const last = cat.history[cat.history.length - 1];
@@ -447,10 +513,10 @@ export default function FloatingCatCanvas({ paused = false }) {
 
     const handlePointerLeave = () => {
       mouse.active = false;
-      mouse.x = -1000;
-      mouse.y = -1000;
-      mouse.prevX = -1000;
-      mouse.prevY = -1000;
+      mouse.x = -10000;
+      mouse.y = -10000;
+      mouse.prevX = -10000;
+      mouse.prevY = -10000;
       if (mouse.draggedCat) {
         mouse.draggedCat.isDragging = false;
         mouse.draggedCat = null;
@@ -458,38 +524,44 @@ export default function FloatingCatCanvas({ paused = false }) {
       for (const cat of cats) cat.isHovered = false;
     };
 
-    const handleResize = () => {
-      width = canvas.width = window.innerWidth;
-      height = canvas.height = window.innerHeight;
-      computeHomePositions(false);
+    // Synchronous resize handler: never resets or reshuffles cats!
+    // Updates viewport dimensions, updates cached exclusion rects, and immediately redraws
+    // so dragging, snapping, or maximizing produces zero blank-frame flicker.
+    const handleViewportChange = () => {
+      syncCanvasBackingStore();
+      measureBlockedZones();
+      applyViewportScaleToHomes();
+      if (!pausedRef.current) {
+        draw();
+      }
     };
 
-    window.addEventListener('resize', handleResize);
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        measureBlockedZones();
+      });
+      const cardEl = document.querySelector('.landing-order-card');
+      const heroEl = document.querySelector('.landing-hero');
+      if (cardEl) ro.observe(cardEl);
+      if (heroEl) ro.observe(heroEl);
+    }
+
+    window.addEventListener('resize', handleViewportChange);
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointerleave', handlePointerLeave);
 
-    // Physics Loop
-    function updatePhysics() {
-      // Find card area to keep cats from bunching underneath it
-      const cardEl = document.querySelector('.landing-order-card');
-      let cardBox = null;
-      if (cardEl) {
-        const cr = cardEl.getBoundingClientRect();
-        cardBox = {
-          left: cr.left - 24,
-          right: cr.right + 24,
-          top: cr.top - 20,
-          bottom: cr.bottom + 20,
-          cx: cr.left + cr.width / 2,
-          cy: cr.top + cr.height / 2,
-        };
-      }
+    function updatePhysics(nowMs) {
+      const activeHalfW = Math.max(BASE_HALF_W, width / 2);
+      const activeHalfH = Math.max(BASE_HALF_H, height / 2);
+      const wallPadX = Math.max(55, Math.min(85, Math.round(activeHalfW * 0.1)));
+      const wallPadY = Math.max(50, Math.min(80, Math.round(activeHalfH * 0.14)));
 
-      // 1. Direct Physical Cursor Collision & Proximity Push
+      // 1. Cursor push
       if (mouse.active && !mouse.draggedCat) {
-        const cursorRadius = 36; // Physical paddle
+        const cursorRadius = 36;
         const mouseSpeed = Math.hypot(mouse.vx, mouse.vy);
 
         for (const cat of cats) {
@@ -498,7 +570,6 @@ export default function FloatingCatCanvas({ paused = false }) {
           const dist = Math.hypot(dx, dy);
           const touchDist = cat.radius + cursorRadius;
 
-          // Direct hit / touch: energetic bounce!
           if (dist < touchDist && dist > 0) {
             const nx = dx / dist;
             const ny = dy / dist;
@@ -510,7 +581,6 @@ export default function FloatingCatCanvas({ paused = false }) {
             cat.squish = 0.4;
             addSparks(cat.x, cat.y, 4);
           } else if (dist < 180 && dist > 0) {
-            // Proximity wind: smoothly push cats away from cursor trajectory
             const forceRatio = Math.pow(1 - dist / 180, 1.4);
             const force = forceRatio * 2.6;
             cat.vx += (dx / dist) * force;
@@ -518,12 +588,11 @@ export default function FloatingCatCanvas({ paused = false }) {
           }
         }
 
-        // Decay mouse momentum
         mouse.vx *= 0.65;
         mouse.vy *= 0.65;
       }
 
-      // 2. Shockwaves Blast
+      // 2. Shockwaves
       for (let i = shockwaves.length - 1; i >= 0; i--) {
         const sw = shockwaves[i];
         sw.r += 8;
@@ -548,7 +617,7 @@ export default function FloatingCatCanvas({ paused = false }) {
         if (sw.r >= sw.maxR) shockwaves.splice(i, 1);
       }
 
-      // 3. Cat-to-Cat Elastic Collisions
+      // 3. Cat-to-cat elastic collisions
       for (let i = 0; i < cats.length; i++) {
         for (let j = i + 1; j < cats.length; j++) {
           const c1 = cats[i];
@@ -565,7 +634,6 @@ export default function FloatingCatCanvas({ paused = false }) {
             const nx = dx / dist;
             const ny = dy / dist;
 
-            // Separate
             if (!c1.isDragging && !c2.isDragging) {
               c1.x -= nx * overlap * 0.5;
               c1.y -= ny * overlap * 0.5;
@@ -579,7 +647,6 @@ export default function FloatingCatCanvas({ paused = false }) {
               c1.y -= ny * overlap;
             }
 
-            // Normal relative velocity
             const kx = c1.vx - c2.vx;
             const ky = c1.vy - c2.vy;
             const p = (2 * (nx * kx + ny * ky)) / (c1.mass + c2.mass);
@@ -598,98 +665,89 @@ export default function FloatingCatCanvas({ paused = false }) {
               c2.squish = Math.min(0.4, c2.squish + 0.24);
             }
 
-            // Pop sparks
             addSparks((c1.x + c2.x) / 2, (c1.y + c2.y) / 2, 2);
           }
         }
       }
 
-      // 4. Update Position, Restoring Elastic Physics to Home Position, Bounds Bounce
+      // 4. World-space home spring + center UI repulsion + arena boundary bounce
       for (const cat of cats) {
         if (!cat.isDragging) {
-          // Repulsion from card if pushed inside
-          if (cardBox) {
+          for (const zone of worldBlockedZones) {
             if (
-              cat.x > cardBox.left &&
-              cat.x < cardBox.right &&
-              cat.y > cardBox.top &&
-              cat.y < cardBox.bottom
+              cat.x > zone.left &&
+              cat.x < zone.right &&
+              cat.y > zone.top &&
+              cat.y < zone.bottom
             ) {
-              const dx = cat.x - cardBox.cx;
-              const dy = cat.y - cardBox.cy;
+              const dx = cat.x - zone.cx;
+              const dy = cat.y - zone.cy;
               const d = Math.hypot(dx, dy) || 1;
-              cat.vx += (dx / d) * 0.85;
-              cat.vy += (dy / d) * 0.85;
+              cat.vx += (dx / d) * 1.1;
+              cat.vy += (dy / d) * 0.65;
             }
           }
 
-          // Gentle breathing float oscillation around home position
-          const t = Date.now() * cat.floatSpeed + cat.phase;
+          const t = nowMs * cat.floatSpeed + cat.phase;
           const targetX = cat.homeX + Math.sin(t) * cat.idleRadiusX;
           const targetY = cat.homeY + Math.cos(t * 0.88) * cat.idleRadiusY;
 
-          // Restoring spring pulling cat slowly and smoothly back to its home place
           const dx = targetX - cat.x;
           const dy = targetY - cat.y;
           const distToHome = Math.hypot(dx, dy);
 
-          // Adaptive spring: responsive return when far (e.g. entrance drop or flung), gentle floaty return when close
           const springK = distToHome > 40 ? 0.007 : 0.003;
           cat.vx += dx * springK;
           cat.vy += dy * springK;
 
-          // Loose air damping for fluid, organic drift
           cat.vx *= 0.955;
           cat.vy *= 0.955;
 
-          // When settled very close to target, softly calm any micro-jitter
           if (distToHome < 6) {
             cat.vx *= 0.97;
             cat.vy *= 0.97;
           }
 
-          // Speed limit
           const speed = Math.hypot(cat.vx, cat.vy);
-          const maxSpeed = 16;
-          if (speed > maxSpeed) {
-            cat.vx = (cat.vx / speed) * maxSpeed;
-            cat.vy = (cat.vy / speed) * maxSpeed;
+          if (speed > 16) {
+            cat.vx = (cat.vx / speed) * 16;
+            cat.vy = (cat.vy / speed) * 16;
           }
 
           cat.x += cat.vx;
           cat.y += cat.vy;
 
-          // Loose upright rotation restoration
           const targetAngle = Math.sin(t * 0.5) * 0.05;
           cat.angle += (targetAngle - cat.angle) * 0.03;
           cat.vAngle *= 0.95;
 
-          // Wall bounces: cushioned boundary so cats never touch or clip the edges
-          const wallPadX = Math.max(55, Math.min(85, Math.round(width * 0.05)));
-          const wallPadY = Math.max(50, Math.min(80, Math.round(height * 0.07)));
+          const minX = -activeHalfW + wallPadX;
+          const maxX = activeHalfW - wallPadX;
+          const minY = -activeHalfH + wallPadY;
+          const maxY = activeHalfH - wallPadY;
 
-          if (cat.x - cat.radius < wallPadX) {
-            cat.x = wallPadX + cat.radius;
+          if (cat.x - cat.radius < minX) {
+            cat.x = minX + cat.radius;
             cat.vx = Math.abs(cat.vx) * 0.82;
             cat.vAngle += (Math.random() - 0.5) * 0.07;
             cat.squish = 0.25;
             addSparks(cat.x - cat.radius, cat.y, 2);
-          } else if (cat.x + cat.radius > width - wallPadX) {
-            cat.x = width - wallPadX - cat.radius;
+          } else if (cat.x + cat.radius > maxX) {
+            cat.x = maxX - cat.radius;
             cat.vx = -Math.abs(cat.vx) * 0.82;
             cat.vAngle += (Math.random() - 0.5) * 0.07;
             cat.squish = 0.25;
             addSparks(cat.x + cat.radius, cat.y, 2);
           }
 
-          if (cat.y - cat.radius < wallPadY && cat.vy < 0) {
-            cat.y = wallPadY + cat.radius;
+          if (cat.y - cat.radius < minY && cat.vy < 0) {
+            cat.y = minY + cat.radius;
             cat.vy = Math.abs(cat.vy) * 0.82;
             cat.vAngle += (Math.random() - 0.5) * 0.07;
             cat.squish = 0.25;
             addSparks(cat.x, cat.y - cat.radius, 2);
-          } else if (cat.y + cat.radius > height - wallPadY) {
-            cat.y = height - wallPadY - cat.radius;
+          } else if (cat.y + cat.radius > maxY) {
+            cat.y = maxY - cat.radius;
             cat.vy = -Math.abs(cat.vy) * 0.82;
             cat.vAngle += (Math.random() - 0.5) * 0.07;
             cat.squish = 0.25;
@@ -697,21 +755,18 @@ export default function FloatingCatCanvas({ paused = false }) {
           }
         }
 
-        // Squish spring oscillation
         cat.squishV += (0 - cat.squish) * 0.2;
         cat.squishV *= 0.76;
         cat.squish += cat.squishV;
 
-        // Entrance Pop-In & Scale Interpolation
         if (!cat.hasPopped) {
-          const elapsed = entranceStartTime ? Date.now() - entranceStartTime : 9999;
+          const elapsed = entranceStartTime ? nowMs - entranceStartTime : 9999;
           if (elapsed >= cat.popDelay) {
             cat.isPopping = true;
             cat.popScaleV += (1.0 - cat.popScale) * 0.16;
             cat.popScaleV *= 0.72;
             cat.popScale += cat.popScaleV;
 
-            // Trigger a quick spark burst at the peak of the pop
             if (cat.popScale > 1.15 && !cat.sparksSpawned) {
               cat.sparksSpawned = true;
               addSparks(cat.x, cat.y, 3);
@@ -729,13 +784,12 @@ export default function FloatingCatCanvas({ paused = false }) {
             cat.currentScale = 0;
           }
         } else {
-          // Smooth scale interpolation for hover & drag
           const targetScale = cat.isDragging ? 1.35 : (cat.isHovered ? 1.25 : 1.0);
           cat.currentScale += (targetScale - cat.currentScale) * 0.2;
         }
       }
 
-      // 5. Sparks Lifecycle
+      // 5. Sparks
       for (let i = sparks.length - 1; i >= 0; i--) {
         const s = sparks[i];
         s.x += s.vx;
@@ -748,30 +802,41 @@ export default function FloatingCatCanvas({ paused = false }) {
       }
     }
 
-    // Render Loop
     function draw() {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
-      // 1. Draw Shockwave Rings
+      // Translate camera origin to center of viewport -> world coordinates map cleanly 1:1
+      const camX = width / 2;
+      const camY = height / 2;
+      const cullMargin = 90;
+
+      // 1. Shockwaves
       for (const sw of shockwaves) {
+        const sx = camX + sw.x;
+        const sy = camY + sw.y;
         ctx.save();
         ctx.beginPath();
-        ctx.arc(sw.x, sw.y, sw.r, 0, Math.PI * 2);
+        ctx.arc(sx, sy, sw.r, 0, Math.PI * 2);
         ctx.strokeStyle = `rgba(232, 64, 44, ${sw.alpha * 0.6})`;
         ctx.lineWidth = 3.5;
         ctx.setLineDash([10, 6]);
         ctx.stroke();
 
         ctx.beginPath();
-        ctx.arc(sw.x, sw.y, Math.max(0, sw.r - 10), 0, Math.PI * 2);
+        ctx.arc(sx, sy, Math.max(0, sw.r - 10), 0, Math.PI * 2);
         ctx.strokeStyle = `rgba(229, 169, 60, ${sw.alpha * 0.5})`;
         ctx.lineWidth = 2.5;
         ctx.stroke();
         ctx.restore();
       }
 
-      // 2. Draw Sparks
+      // 2. Sparks
       for (const s of sparks) {
+        const sx = camX + s.x;
+        const sy = camY + s.y;
+        if (sx < -20 || sx > width + 20 || sy < -20 || sy > height + 20) continue;
+
         ctx.save();
         ctx.globalAlpha = Math.max(0, s.alpha);
         ctx.fillStyle = s.color;
@@ -781,40 +846,41 @@ export default function FloatingCatCanvas({ paused = false }) {
         if (s.isStar) {
           const sz = s.size * 1.5;
           ctx.beginPath();
-          ctx.moveTo(s.x, s.y - sz);
-          ctx.quadraticCurveTo(s.x, s.y, s.x + sz, s.y);
-          ctx.quadraticCurveTo(s.x, s.y, s.x, s.y + sz);
-          ctx.quadraticCurveTo(s.x, s.y, s.x - sz, s.y);
-          ctx.quadraticCurveTo(s.x, s.y, s.x, s.y - sz);
+          ctx.moveTo(sx, sy - sz);
+          ctx.quadraticCurveTo(sx, sy, sx + sz, sy);
+          ctx.quadraticCurveTo(sx, sy, sx, sy + sz);
+          ctx.quadraticCurveTo(sx, sy, sx - sz, sy);
+          ctx.quadraticCurveTo(sx, sy, sx, sy - sz);
           ctx.fill();
           ctx.stroke();
         } else {
           ctx.beginPath();
-          ctx.arc(s.x, s.y, s.size, 0, Math.PI * 2);
+          ctx.arc(sx, sy, s.size, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
         }
         ctx.restore();
       }
 
-      // 3. Draw Cats
+      // 3. Cats (frustum-culled to visible viewport + pre-baked GPU sprite blit!)
       for (const cat of cats) {
-        if (!cat.img || !cat.img.complete || cat.img.naturalWidth === 0) continue;
         if (cat.currentScale <= 0.01) continue;
+        const sx = camX + cat.x;
+        const sy = camY + cat.y;
+        if (sx < -cullMargin || sx > width + cullMargin || sy < -cullMargin || sy > height + cullMargin) {
+          continue;
+        }
+
+        const sprite = getSprite(cat, cat.isHovered || cat.isDragging);
+        if (!sprite) continue;
 
         ctx.save();
-        ctx.translate(cat.x, cat.y);
+        ctx.translate(sx, sy);
         ctx.rotate(cat.angle);
 
-        // Hover & dragging scale + collision squish
         const s = cat.currentScale;
-        const sx = s * (1 + cat.squish);
-        const sy = s * (1 - cat.squish);
-        ctx.scale(sx, sy);
+        ctx.scale(s * (1 + cat.squish), s * (1 - cat.squish));
 
-        const size = cat.radius * 2;
-
-        // Hover Comic Halo Ring
         if (cat.isHovered || cat.isDragging) {
           ctx.save();
           ctx.beginPath();
@@ -826,38 +892,36 @@ export default function FloatingCatCanvas({ paused = false }) {
           ctx.restore();
         }
 
-        // Retro sticker die-cut drop shadow
-        ctx.shadowColor = cat.isDragging ? 'rgba(232, 64, 44, 0.45)' : 'rgba(26, 26, 26, 0.28)';
-        ctx.shadowBlur = cat.isHovered ? 4 : 0;
-        ctx.shadowOffsetX = cat.isDragging ? 5 : 2.5;
-        ctx.shadowOffsetY = cat.isDragging ? 7 : 3.5;
-
-        if (cat.img && cat.img.complete && cat.img.naturalWidth > 0) {
-          ctx.drawImage(cat.img, -cat.radius, -cat.radius, size, size);
-        }
+        ctx.drawImage(
+          sprite.canvas,
+          -sprite.offset,
+          -sprite.offset,
+          sprite.logicalSize,
+          sprite.logicalSize
+        );
         ctx.restore();
       }
     }
 
-    function loop() {
-      if (pausedRef.current) {
-        animationFrameId = requestAnimationFrame(loop);
-        return;
+    function loop(nowMs) {
+      if (!pausedRef.current) {
+        updatePhysics(nowMs);
+        draw();
       }
-      updatePhysics();
-      draw();
       animationFrameId = requestAnimationFrame(loop);
     }
 
-    loop();
+    animationFrameId = requestAnimationFrame(loop);
 
     return () => {
       cancelAnimationFrame(animationFrameId);
-      window.removeEventListener('resize', handleResize);
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', handleViewportChange);
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointerleave', handlePointerLeave);
+      spriteCache.clear();
     };
   }, []);
 
@@ -865,7 +929,7 @@ export default function FloatingCatCanvas({ paused = false }) {
     <canvas
       ref={canvasRef}
       style={{
-        position: 'absolute',
+        position: 'fixed',
         inset: 0,
         width: '100%',
         height: '100%',
