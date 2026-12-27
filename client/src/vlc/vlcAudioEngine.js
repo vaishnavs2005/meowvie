@@ -33,6 +33,7 @@ export class VlcAudioEngine {
 
     // Playback clock & scheduling state
     this.isPlaying = false;
+    this.playbackRate = 1.0;
     this.generation = 0;
     this.activeSources = new Set();
     this.anchorCtxTime = 0;
@@ -86,12 +87,28 @@ export class VlcAudioEngine {
         if ((ctx.state === 'suspended' || ctx.state === 'interrupted') && this.enabled && this.isPlaying) {
           ctx.resume().catch(() => {});
         }
+        this.notifyState();
       };
     }
     if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
       this.ctx.resume().catch(() => {});
     }
+    this.notifyState();
     return this.ctx;
+  }
+
+  notifyState() {
+    if (!this.onStateChange) return;
+    this.onStateChange({
+      decoding: this.inFlightDecodes.size > 0,
+      suspended: Boolean(this.ctx && this.ctx.state !== 'running'),
+    });
+  }
+
+  setDuration(dur) {
+    if (isFinite(dur) && dur > 0) {
+      this.duration = dur;
+    }
   }
 
   async ensureResumed() {
@@ -102,6 +119,7 @@ export class VlcAudioEngine {
         await ctx.resume();
       } catch (_) {}
     }
+    this.notifyState();
     return ctx;
   }
 
@@ -242,12 +260,14 @@ export class VlcAudioEngine {
     }
 
     if (this.inFlightDecodes.has(key)) {
-      return this.inFlightDecodes.get(key);
+      const pending = await this.inFlightDecodes.get(key);
+      if (pending) return pending;
+      // If a prior generation's decode returned null, fall through to fresh decode for the active playhead
     }
 
     const trackIdentity = `${this.file.name}:${this.audioIndex}`;
     const promise = (async () => {
-      if (this.onStateChange) this.onStateChange({ decoding: true });
+      this.notifyState();
       try {
         const decoded = await vlcAudioWasmCore.decodeAudioSegment(
           this.file,
@@ -255,7 +275,14 @@ export class VlcAudioEngine {
           startSec,
           GRID_SECONDS,
           SAMPLE_RATE,
-          () => !this.enabled || `${this.file?.name}:${this.audioIndex}` !== trackIdentity || trackGen < this.generation - 1
+          () => {
+            if (!this.enabled || `${this.file?.name}:${this.audioIndex}` !== trackIdentity) return true;
+            // Cancel only if playhead seeked far away (> 24s) from this block
+            if (this.isPlaying && Math.abs(startSec - this.pendingSeekBaseTime) > GRID_SECONDS * 3 && trackGen < this.generation) {
+              return true;
+            }
+            return false;
+          }
         );
         if (!decoded || decoded.frames === 0) {
           return null;
@@ -284,9 +311,7 @@ export class VlcAudioEngine {
         return entry;
       } finally {
         this.inFlightDecodes.delete(key);
-        if (this.onStateChange && this.inFlightDecodes.size === 0) {
-          this.onStateChange({ decoding: false });
-        }
+        this.notifyState();
       }
     })();
 
@@ -325,6 +350,7 @@ export class VlcAudioEngine {
     const myGen = ++this.generation;
     this.stopAllSources();
     this.isPlaying = true;
+    this.playbackRate = playbackRate || 1.0;
     this.isPumping = false;
     this.pendingSeekBaseTime = targetStart;
     this.awaitingSeekDecode = !this.findCachedBlockForTime(targetStart);
@@ -454,7 +480,7 @@ export class VlcAudioEngine {
 
   getEstimatedMediaTime() {
     if (!this.ctx || !this.isPlaying) return this.anchorMediaTime;
-    return this.anchorMediaTime + Math.max(0, this.ctx.currentTime - this.anchorCtxTime);
+    return this.anchorMediaTime + Math.max(0, this.ctx.currentTime - this.anchorCtxTime) * (this.playbackRate || 1.0);
   }
 
   /**
@@ -473,8 +499,10 @@ export class VlcAudioEngine {
       return;
     }
 
+    this.playbackRate = playbackRate || 1.0;
     if (this.ctx && (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted')) {
-      this.ctx.resume().catch(() => {});
+      this.ctx.resume().then(() => this.notifyState()).catch(() => {});
+      this.notifyState();
     }
 
     // Recovery watchdog: if audio pipeline stalled silently with no active sources, restart cleanly

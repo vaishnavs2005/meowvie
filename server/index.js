@@ -306,13 +306,14 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('resync_broadcast_state', ({ roomId, targetUserId, time, playing }) => {
+  socket.on('resync_broadcast_state', ({ roomId, targetUserId, time, playing, noVideo }) => {
     const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();
     if (!cleanRoomId) return;
 
     const payload = {
       time: Number(time) || 0,
       playing: Boolean(playing),
+      noVideo: Boolean(noVideo),
       timestamp: Date.now(),
       fromId: socket.id,
     };

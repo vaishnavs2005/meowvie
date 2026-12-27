@@ -1601,6 +1601,46 @@ body:has(.video-container:fullscreen) {
   color: var(--accent-mustard-light);
 }
 
+.player-top-actions .player-resync-pill {
+  background: rgba(231, 162, 39, 0.22);
+  color: #FFFDF8;
+  border: 2px solid var(--accent-mustard);
+  outline: 1.5px solid #1A1A1A;
+  box-shadow: var(--shadow-comic-sm);
+  cursor: pointer;
+  transition: transform var(--transition-fast), background var(--transition-fast);
+}
+.player-top-actions .player-resync-pill:hover {
+  background: rgba(231, 162, 39, 0.38);
+  transform: translateY(-1px);
+}
+
+.film-audio-unlock-pill {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 18px;
+  border-radius: var(--radius-full);
+  background: var(--accent-red);
+  color: #FFFFFF;
+  font-weight: 800;
+  font-size: 0.85rem;
+  border: 2.5px solid var(--stroke-cream);
+  outline: 2px solid #1A1A1A;
+  box-shadow: var(--shadow-comic);
+  cursor: pointer;
+  pointer-events: auto;
+  animation: pulseMic 1.4s infinite;
+}
+.film-audio-unlock-pill:hover {
+  background: var(--accent-red-hover);
+}
+
 .player-top-actions .player-chat-toggle-btn {
   background: rgba(20, 19, 17, 0.88);
   color: #FFFDF8;
@@ -3069,6 +3109,8 @@ body:has(.video-container:fullscreen) {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
   padding: 8px 14px;
   margin-top: 10px;
   background: var(--bg-cream-tint);
@@ -3080,11 +3122,21 @@ body:has(.video-container:fullscreen) {
 .sync-indicators {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 260px;
+  flex-wrap: wrap;
+}
+
+.stage-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .partner-file-badge {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 0.8rem;
@@ -3094,6 +3146,13 @@ body:has(.video-container:fullscreen) {
   padding: 4px 10px;
   border-radius: var(--radius-full);
   border: 1.5px solid var(--border-subtle);
+  min-width: 0;
+  max-width: min(320px, 100%);
+}
+.partner-file-badge span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .change-video-footer-btn {

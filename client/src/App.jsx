@@ -379,8 +379,8 @@ export default function App() {
         const currentDiff = localTime - data.time;
         setDrift(currentDiff);
 
-        // Drift correction: if drift > 1.5 seconds and remote is playing, snap to remote time
-        if (Math.abs(currentDiff) > 1.5 && data.playing && !videoRef.current.paused) {
+        // Tighter drift correction: if drift > 1.1s and remote is playing, snap smoothly to partner time
+        if (Math.abs(currentDiff) > 1.1 && data.playing && !videoRef.current.paused) {
           console.log(`Auto-correcting drift: ${currentDiff.toFixed(2)}s`);
           syncEngine.runProgrammaticUpdate(() => {
             videoRef.current.currentTime = data.time;
@@ -425,14 +425,18 @@ export default function App() {
           showToast('Microphone permission was denied by browser settings.');
         }
       },
+      onResyncNotice: (msg) => {
+        if (msg) showToast(`🔄 ${msg}`);
+      },
     });
 
-    // Provide local state on peer resync request
+    // Provide local state on peer resync request (only if a video is actually loaded)
     syncEngine.onLocalStateRequested = () => {
-      if (!videoRef.current) return null;
+      const v = videoRef.current;
+      if (!v || !v.src || v.readyState === 0) return null;
       return {
-        time: videoRef.current.currentTime,
-        playing: !videoRef.current.paused,
+        time: v.currentTime,
+        playing: !v.paused,
       };
     };
 
@@ -694,13 +698,17 @@ export default function App() {
   };
 
   // Manual Resync
+  const partnerPresent = users.some((u) => u.id !== currentUser?.id);
   const handleManualResync = () => {
-    showToast('Requesting resync with partner...');
+    if (!partnerPresent) {
+      showToast('Waiting for your partner to join the room before resyncing.');
+      return;
+    }
+    showToast('🔄 Syncing playback with partner...');
     syncEngine.requestResync();
   };
 
   const isHost = currentUser?.isHost;
-  const partnerPresent = users.some((u) => u.id !== currentUser?.id);
 
   return (
     <div className="app-container">
@@ -772,6 +780,8 @@ export default function App() {
                 onSendMessage={handleSendMessage}
                 onSendReaction={handleSendReaction}
                 onSeekToTime={handleSeekToTime}
+                onManualResync={handleManualResync}
+                partnerPresent={partnerPresent}
                 toasts={toasts}
                 onDismissToast={dismissToast}
                 onFullscreenChange={setIsFullscreen}

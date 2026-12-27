@@ -53,9 +53,10 @@ export default function SyncStatusBar({
         )}
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+      <div className="stage-footer-actions">
         {onChangeVideo && (
           <button
+            type="button"
             onClick={onChangeVideo}
             className="change-video-footer-btn"
             title="Choose or switch video file"
@@ -66,6 +67,7 @@ export default function SyncStatusBar({
         )}
 
         <button
+          type="button"
           onClick={onManualResync}
           className="resync-btn"
           title="Force playback synchronization with your partner"

@@ -65,7 +65,9 @@ class SyncEngine {
       onVoiceEnd: () => {},
       onVoiceStream: () => {},
       onVoiceNotice: () => {},
+      onResyncNotice: () => {},
     };
+    this._resyncRequestedAt = 0;
   }
 
   init(serverUrl = '') {
@@ -143,7 +145,7 @@ class SyncEngine {
     });
 
     this.socket.on('resync_requested_by_peer', (data) => {
-      // When partner asks for resync, we reply with our current state if we are playing
+      // Reply with active playback state, or signal if this peer hasn't loaded a video yet
       if (this.onLocalStateRequested) {
         const state = this.onLocalStateRequested();
         if (state) {
@@ -153,14 +155,29 @@ class SyncEngine {
             time: state.time,
             playing: state.playing,
           });
+        } else {
+          this.socket.emit('resync_broadcast_state', {
+            roomId: this.roomId,
+            targetUserId: data.requesterId,
+            noVideo: true,
+          });
         }
       }
     });
 
     this.socket.on('resync_apply_state', (data) => {
+      if (data?.noVideo) {
+        this._resyncRequestedAt = 0;
+        this.callbacks.onResyncNotice('Partner has not loaded a video file yet.');
+        return;
+      }
+      const rttHalfSec = (this._resyncRequestedAt && data.playing)
+        ? Math.min(0.75, Math.max(0, (performance.now() - this._resyncRequestedAt) / 2000))
+        : 0;
+      this._resyncRequestedAt = 0;
       this.callbacks.onVideoAction({
         type: data.playing ? 'play' : 'pause',
-        time: data.time,
+        time: Math.max(0, (Number(data.time) || 0) + rttHalfSec),
         isResync: true,
       });
     });
@@ -355,6 +372,7 @@ class SyncEngine {
 
   requestResync() {
     if (!this.socket || !this.roomId) return;
+    this._resyncRequestedAt = performance.now();
     this.socket.emit('resync_request', { roomId: this.roomId });
   }
 
