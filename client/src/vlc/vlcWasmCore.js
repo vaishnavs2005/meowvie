@@ -21,10 +21,40 @@ class VlcWasmCore {
     this.loadPromise = null;
     this.loaded = false;
     this.mountedFile = null;
+    this.mountedFileKey = null;
     this.mountedPath = null;
     this.queue = Promise.resolve();
     this.logListeners = new Set();
     this.progressListeners = new Set();
+  }
+
+  getFileKey(file) {
+    if (!file) return '';
+    return `${file.name}:${file.size}:${file.lastModified || 0}`;
+  }
+
+  /**
+   * Cleanly terminate and reset the WASM worker after a fatal runtime error
+   * so subsequent operations recover transparently without requiring a page reload.
+   */
+  reset() {
+    const old = this.ffmpeg;
+    this.ffmpeg = null;
+    this.loaded = false;
+    this.loadPromise = null;
+    this.mountedFile = null;
+    this.mountedFileKey = null;
+    this.mountedPath = null;
+    if (old && typeof old.terminate === 'function') {
+      try {
+        old.terminate();
+      } catch (_) {}
+    }
+  }
+
+  isFatalRuntimeError(err) {
+    const msg = String(err?.message || err || '');
+    return /RuntimeError|Aborted|memory access out of bounds|unreachable|table index|WORKERFS|terminated/i.test(msg);
   }
 
   /**
@@ -95,7 +125,8 @@ class VlcWasmCore {
    */
   async mountFileInternal(file) {
     const ffmpeg = await this.ensureLoaded();
-    if (this.mountedFile === file && this.mountedPath) {
+    const fileKey = this.getFileKey(file);
+    if (this.mountedFile === file && this.mountedFileKey === fileKey && this.mountedPath) {
       return this.mountedPath;
     }
 
@@ -105,11 +136,12 @@ class VlcWasmCore {
       // /input already exists
     }
 
-    if (this.mountedFile) {
+    if (this.mountedFile || this.mountedPath) {
       try {
         await ffmpeg.unmount('/input');
       } catch (_) {}
       this.mountedFile = null;
+      this.mountedFileKey = null;
       this.mountedPath = null;
     }
 
@@ -119,6 +151,7 @@ class VlcWasmCore {
     }
 
     this.mountedFile = file;
+    this.mountedFileKey = fileKey;
     this.mountedPath = `/input/${file.name}`;
     return this.mountedPath;
   }
@@ -278,7 +311,15 @@ class VlcWasmCore {
         outPath,
       ];
 
-      const ret = await ffmpeg.exec(args);
+      let ret;
+      try {
+        ret = await ffmpeg.exec(args);
+      } catch (execErr) {
+        if (this.isFatalRuntimeError(execErr)) {
+          this.reset();
+        }
+        throw execErr;
+      }
       if (ret !== 0) {
         throw new Error(`Audio decode exited with code ${ret}`);
       }

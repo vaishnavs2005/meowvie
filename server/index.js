@@ -56,6 +56,65 @@ if (httpsServer) {
 // Rooms State
 // Map<roomId, { users: Map<socketId, { username, isHost, fileInfo, joinedAt }>, playback: { playing, time, updatedAt, lastActionBy }, mode: 'co-op' | 'host-only', messages: [] }>
 const rooms = new Map();
+// Active multi-peer resync requests: Map<`${requesterId}:${requestId}`, { requesterId, roomId, expectedPeers, responses, timer, resolved, requestId }>
+const pendingResyncs = new Map();
+
+function selectBestResyncState(responses, fallbackPlayback = null) {
+  const withVideo = responses.filter((r) => !r.noVideo && isFinite(r.time));
+  if (withVideo.length > 0) {
+    const hostState = withVideo.find((r) => r.isHost);
+    if (hostState) return hostState;
+    const playingState = withVideo.find((r) => r.playing);
+    if (playingState) return playingState;
+    return withVideo[0];
+  }
+  if (fallbackPlayback && fallbackPlayback.lastActionBy) {
+    const elapsedSec = fallbackPlayback.playing && fallbackPlayback.updatedAt
+      ? Math.max(0, (Date.now() - fallbackPlayback.updatedAt) / 1000)
+      : 0;
+    return {
+      time: Math.max(0, (Number(fallbackPlayback.time) || 0) + elapsedSec),
+      playing: Boolean(fallbackPlayback.playing),
+      noVideo: false,
+      fromServerCache: true,
+    };
+  }
+  return { noVideo: true };
+}
+
+function finalizeResyncRequest(key) {
+  const entry = pendingResyncs.get(key);
+  if (!entry || entry.resolved) return;
+  entry.resolved = true;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  pendingResyncs.delete(key);
+
+  const room = rooms.get(entry.roomId);
+  const chosen = selectBestResyncState(entry.responses, room?.playback || null);
+
+  if (room && !chosen.noVideo) {
+    room.playback = {
+      playing: Boolean(chosen.playing),
+      time: Math.max(0, Number(chosen.time) || 0),
+      updatedAt: Date.now(),
+      lastActionBy: chosen.fromName || room.playback.lastActionBy || 'Partner',
+    };
+  }
+
+  io.to(entry.requesterId).emit('resync_apply_state', {
+    requestId: entry.requestId,
+    time: Number(chosen.time) || 0,
+    playing: Boolean(chosen.playing),
+    noVideo: Boolean(chosen.noVideo),
+    fromId: chosen.fromId || null,
+    fromName: chosen.fromName || null,
+    fromServerCache: Boolean(chosen.fromServerCache),
+    timestamp: Date.now(),
+  });
+}
 
 function getOrCreateRoom(roomId) {
   const cleanId = roomId.trim().toLowerCase();
@@ -238,28 +297,37 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Periodic heartbeat for drift correction
-  socket.on('video_heartbeat', ({ roomId, time, playing }) => {
+  // Periodic heartbeat for drift correction (includes host authority flag)
+  socket.on('video_heartbeat', ({ roomId, time, playing, hasVideo }) => {
     const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();
     if (!cleanRoomId || !rooms.has(cleanRoomId)) return;
 
     const room = rooms.get(cleanRoomId);
     const user = room.users.get(socket.id);
+    const loaded = hasVideo !== false;
 
-    // Keep server playback roughly up to date
-    if (playing) {
-      room.playback.playing = true;
-      room.playback.time = Number(time) || 0;
+    // Prefer host heartbeat (or active playing peer) for server playback snapshot
+    if (loaded && (user?.isHost || (playing && !room.playback.playing))) {
+      room.playback.playing = Boolean(playing);
+      room.playback.time = Math.max(0, Number(time) || 0);
       room.playback.updatedAt = Date.now();
+      if (user?.username) room.playback.lastActionBy = user.username;
     }
 
     socket.to(cleanRoomId).emit('partner_heartbeat', {
       senderId: socket.id,
       senderName: user ? user.username : 'Partner',
-      time: Number(time) || 0,
+      isHost: Boolean(user?.isHost),
+      hasVideo: loaded,
+      time: Math.max(0, Number(time) || 0),
       playing: Boolean(playing),
       timestamp: Date.now(),
     });
+  });
+
+  // Lightweight RTT ping for latency-compensated sync (zero cross-device wall-clock skew)
+  socket.on('sync_ping', ({ clientSentAt } = {}) => {
+    socket.emit('sync_pong', { clientSentAt, serverTime: Date.now() });
   });
 
   // Exchange local video metadata (file name, duration, size)
@@ -291,37 +359,73 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Manual Resync
-  socket.on('resync_request', ({ roomId }) => {
+  // Manual Resync (single deterministic best-state resolution across 2-5 participants)
+  socket.on('resync_request', ({ roomId, requestId } = {}) => {
     const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();
     if (!cleanRoomId || !rooms.has(cleanRoomId)) return;
 
     const room = rooms.get(cleanRoomId);
     const user = room.users.get(socket.id);
+    const reqId = requestId || `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const expectedPeers = Math.max(0, room.users.size - 1);
+
+    if (expectedPeers === 0) {
+      socket.emit('resync_apply_state', { requestId: reqId, solo: true, timestamp: Date.now() });
+      return;
+    }
+
+    const key = `${socket.id}:${reqId}`;
+    const timer = setTimeout(() => finalizeResyncRequest(key), 380);
+    pendingResyncs.set(key, {
+      requesterId: socket.id,
+      roomId: cleanRoomId,
+      requestId: reqId,
+      expectedPeers,
+      responses: [],
+      timer,
+      resolved: false,
+    });
 
     // Ask other users for their active state
     socket.to(cleanRoomId).emit('resync_requested_by_peer', {
       requesterId: socket.id,
       requesterName: user ? user.username : 'Partner',
+      requestId: reqId,
     });
   });
 
-  socket.on('resync_broadcast_state', ({ roomId, targetUserId, time, playing, noVideo }) => {
+  socket.on('resync_broadcast_state', ({ roomId, targetUserId, requestId, time, playing, noVideo }) => {
     const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();
-    if (!cleanRoomId) return;
+    if (!cleanRoomId || !rooms.has(cleanRoomId)) return;
 
-    const payload = {
-      time: Number(time) || 0,
+    const room = rooms.get(cleanRoomId);
+    const sender = room.users.get(socket.id);
+    const responseObj = {
+      time: Math.max(0, Number(time) || 0),
       playing: Boolean(playing),
       noVideo: Boolean(noVideo),
-      timestamp: Date.now(),
+      isHost: Boolean(sender?.isHost),
       fromId: socket.id,
+      fromName: sender ? sender.username : 'Partner',
+      timestamp: Date.now(),
     };
 
+    if (targetUserId && requestId) {
+      const key = `${targetUserId}:${requestId}`;
+      const entry = pendingResyncs.get(key);
+      if (!entry || entry.resolved) return;
+      entry.responses.push(responseObj);
+      // Resolve immediately if Host responded with a loaded video, or once all peers replied
+      if ((responseObj.isHost && !responseObj.noVideo) || entry.responses.length >= entry.expectedPeers) {
+        finalizeResyncRequest(key);
+      }
+      return;
+    }
+
     if (targetUserId) {
-      io.to(targetUserId).emit('resync_apply_state', payload);
+      io.to(targetUserId).emit('resync_apply_state', responseObj);
     } else {
-      socket.to(cleanRoomId).emit('resync_apply_state', payload);
+      socket.to(cleanRoomId).emit('resync_apply_state', responseObj);
     }
   });
 
@@ -438,6 +542,12 @@ io.on('connection', (socket) => {
 
   // Disconnect
   socket.on('disconnect', () => {
+    for (const [key, entry] of pendingResyncs.entries()) {
+      if (entry.requesterId === socket.id) {
+        if (entry.timer) clearTimeout(entry.timer);
+        pendingResyncs.delete(key);
+      }
+    }
     if (currentRoomId && rooms.has(currentRoomId)) {
       const room = rooms.get(currentRoomId);
       const departingUser = room.users.get(socket.id);

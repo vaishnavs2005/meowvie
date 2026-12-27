@@ -15,6 +15,7 @@ export default function SyncStatusBar({
   myFileInfo,
   partnerPresent,
   onManualResync,
+  isResyncing = false,
   onChangeVideo,
 }) {
   const status = getSyncStatus();
@@ -69,11 +70,11 @@ export default function SyncStatusBar({
         <button
           type="button"
           onClick={onManualResync}
-          className="resync-btn"
+          className={`resync-btn ${isResyncing ? 'is-syncing' : ''}`}
           title="Force playback synchronization with your partner"
         >
-          <RotateCw size={13} />
-          <span>Resync</span>
+          <RotateCw size={13} className={isResyncing ? 'spin' : ''} />
+          <span>{isResyncing ? 'Syncing...' : 'Resync'}</span>
         </button>
       </div>
     </div>

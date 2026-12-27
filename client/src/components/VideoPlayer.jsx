@@ -32,7 +32,7 @@ import { generateSampleMovieBlob } from '../services/sampleVideoGenerator';
 import { demuxMkvHeader, extractMkvSubtitleTrack } from '../vlc/vlcMkvDemuxer';
 import { parseVlcSubtitles } from '../vlc/vlcSubtitleParser';
 import { vlcWasmCore } from '../vlc/vlcWasmCore';
-import { VlcAudioEngine } from '../vlc/vlcAudioEngine';
+import { VlcAudioEngine, unlockFilmAudioContext } from '../vlc/vlcAudioEngine';
 import { VlcMseVideoEngine } from '../vlc/vlcMseVideoEngine';
 
 const SUBTITLE_FILE_REGEX = /\.(srt|vtt|ass|ssa|sub|sbv)$/i;
@@ -63,10 +63,12 @@ export default function VideoPlayer({
   controlMode = 'co-op',
   onToggleControlMode,
   onRegisterChangeVideoTrigger,
+  onRegisterDriftHandler,
   onSendMessage,
   onSendReaction,
   onSeekToTime,
   onManualResync,
+  isResyncing = false,
   partnerPresent = false,
   toasts = [],
   onDismissToast,
@@ -118,12 +120,28 @@ export default function VideoPlayer({
   const audioEngineModeRef = useRef('native');
   const [audioGain, setAudioGain] = useState(1.0); // 0.5 -> 2.0 VLC preamp boost
   const [isAudioDecoding, setIsAudioDecoding] = useState(false);
-  const [isAudioSuspended, setIsAudioSuspended] = useState(false);
-  const [isAutoMutedByPolicy, setIsAutoMutedByPolicy] = useState(false);
+  const isMutedRef = useRef(false);
+  const mediaInfoRef = useRef(null);
+  const audioFallbackBlockedRef = useRef(false);
+  const pendingAutoplayUnmuteRef = useRef(false);
+  const lastRemoteActionIdRef = useRef(null);
+
+  const setAudioModeSync = useCallback((mode) => {
+    audioEngineModeRef.current = mode;
+    setAudioEngineMode(mode);
+  }, []);
 
   useEffect(() => {
     audioEngineModeRef.current = audioEngineMode;
   }, [audioEngineMode]);
+
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+
+  useEffect(() => {
+    mediaInfoRef.current = mediaInfo;
+  }, [mediaInfo]);
 
   // VLC Remux State (when container/video isn't natively accepted by <video>)
   const [remuxState, setRemuxState] = useState({ active: false, progress: 0, message: '' });
@@ -216,18 +234,31 @@ export default function VideoPlayer({
   const isDirectHoverTopRef = useRef(false);
   const isDirectHoverBottomRef = useRef(false);
   const isApplyingRemote = useRef(false);
-  const autoMutedByPolicyRef = useRef(false);
 
-  // Connect VLC Audio Engine decoding + suspended status + live video clock + cleanup
+  // Connect VLC Audio Engine decoding status + silent fallback recovery + live video clock + cleanup
   useEffect(() => {
     const engine = vlcAudioEngineRef.current;
     const mseEngine = vlcMseEngineRef.current;
-    engine.onStateChange = ({ decoding, suspended }) => {
+    engine.onStateChange = ({ decoding }) => {
       if (typeof decoding === 'boolean') setIsAudioDecoding(decoding);
-      if (typeof suspended === 'boolean') setIsAudioSuspended(suspended);
+    };
+    engine.onFatalError = (err, { audioIndex }) => {
+      console.warn('[VLC Core] Audio WASM decode repeatedly failed:', err);
+      const track = mediaInfoRef.current?.audioTracks?.[audioIndex];
+      const video = videoRef.current;
+      // Only fall back to native if track 0 might be natively decodable (never leave video permanently muted)
+      if (audioIndex === 0 && track?.browserNativeAudio !== false && !audioFallbackBlockedRef.current) {
+        audioFallbackBlockedRef.current = true;
+        engine.configure({ enabled: false });
+        setAudioModeSync('native');
+        if (video) {
+          video.muted = pendingAutoplayUnmuteRef.current ? true : isMutedRef.current;
+        }
+      }
     };
     engine.setLiveVideoTimeProvider(() => videoRef.current?.currentTime ?? 0);
     return () => {
+      engine.onFatalError = null;
       engine.setLiveVideoTimeProvider(null);
       engine.destroy();
       mseEngine.destroy();
@@ -235,7 +266,7 @@ export default function VideoPlayer({
         URL.revokeObjectURL(activeObjectUrlRef.current);
       }
     };
-  }, []);
+  }, [setAudioModeSync]);
 
   // Keep VLC Audio Engine volume synchronized
   useEffect(() => {
@@ -244,62 +275,94 @@ export default function VideoPlayer({
       if (audioEngineMode === 'vlc-wasm') {
         videoRef.current.muted = true;
       } else {
-        videoRef.current.muted = isMuted;
+        videoRef.current.muted = pendingAutoplayUnmuteRef.current ? true : isMuted;
         videoRef.current.volume = Math.min(1, Math.max(0, volume));
       }
     }
   }, [volume, audioGain, isMuted, audioEngineMode, videoRef]);
 
-  // Recover film AudioContext & autoplay-muted audio on user gesture or call device switches
-  const recoverFilmAudio = useCallback(() => {
+  // Seamless silent audio recovery on natural user interactions (NEVER restarts healthy live audio!)
+  const recoverFilmAudioSilently = useCallback(() => {
+    unlockFilmAudioContext();
     const video = videoRef.current;
     if (!video) return;
     const mode = audioEngineModeRef.current;
 
-    if (autoMutedByPolicyRef.current) {
-      autoMutedByPolicyRef.current = false;
-      setIsAutoMutedByPolicy(false);
-      setIsMuted(false);
-      video.muted = (mode === 'vlc-wasm');
-      if (onShowToast) onShowToast('🔊 Film audio restored');
+    if (pendingAutoplayUnmuteRef.current) {
+      pendingAutoplayUnmuteRef.current = false;
+      video.muted = mode === 'vlc-wasm' ? true : isMutedRef.current;
     }
 
     if (mode === 'vlc-wasm') {
       const eng = vlcAudioEngineRef.current;
-      eng.ensureResumed().then(() => {
-        setIsAudioSuspended(Boolean(eng.ctx && eng.ctx.state !== 'running'));
-        if (!video.paused && eng.enabled) {
-          eng.startAt(video.currentTime, video.playbackRate);
-        }
-      });
+      if (!eng.enabled) return;
+      const needsResume = Boolean(eng.ctx && eng.ctx.state !== 'running');
+      if (needsResume) {
+        eng.ensureResumed().then(() => {
+          if (!video.paused && eng.enabled && eng.activeSources.size === 0 && !eng.isPumping && !eng.awaitingSeekDecode) {
+            eng.startAt(video.currentTime, video.playbackRate);
+          }
+        });
+      } else if (!video.paused && eng.activeSources.size === 0 && !eng.isPumping && !eng.awaitingSeekDecode) {
+        eng.startAt(video.currentTime, video.playbackRate);
+      }
     }
-  }, [videoRef, onShowToast]);
+  }, [videoRef]);
 
   useEffect(() => {
     if (!videoSrc) return;
-    window.addEventListener('pointerdown', recoverFilmAudio, { passive: true });
-    window.addEventListener('keydown', recoverFilmAudio, { passive: true });
-    window.addEventListener('touchstart', recoverFilmAudio, { passive: true });
+    window.addEventListener('pointerdown', recoverFilmAudioSilently, { passive: true });
+    window.addEventListener('keydown', recoverFilmAudioSilently, { passive: true });
+    window.addEventListener('touchstart', recoverFilmAudioSilently, { passive: true });
     return () => {
-      window.removeEventListener('pointerdown', recoverFilmAudio);
-      window.removeEventListener('keydown', recoverFilmAudio);
-      window.removeEventListener('touchstart', recoverFilmAudio);
+      window.removeEventListener('pointerdown', recoverFilmAudioSilently);
+      window.removeEventListener('keydown', recoverFilmAudioSilently);
+      window.removeEventListener('touchstart', recoverFilmAudioSilently);
     };
-  }, [videoSrc, recoverFilmAudio]);
+  }, [videoSrc, recoverFilmAudioSilently]);
+
+  // Register smooth drift lock handler (pitch-preserved playbackRate micro-sync + clean snap)
+  useEffect(() => {
+    if (!onRegisterDriftHandler) return;
+    onRegisterDriftHandler((targetTime, currentDiff) => {
+      const video = videoRef.current;
+      if (!video || video.paused || !video.currentSrc) return;
+      const absDiff = Math.abs(currentDiff);
+
+      if (absDiff > 1.15) {
+        video.playbackRate = 1.0;
+        video.currentTime = targetTime;
+        setCurrentTime(targetTime);
+        if (audioEngineModeRef.current === 'vlc-wasm') {
+          vlcAudioEngineRef.current.startAt(targetTime, 1.0, true);
+        }
+      } else if (absDiff > 0.16) {
+        // Gentle ±4% pitch-preserved speed nudge brings both viewers into lockstep with zero audio stutter
+        const targetRate = currentDiff > 0 ? 0.96 : 1.04;
+        if (Math.abs(video.playbackRate - targetRate) > 0.005) {
+          video.playbackRate = targetRate;
+        }
+      } else if (Math.abs(video.playbackRate - 1.0) > 0.005) {
+        video.playbackRate = 1.0;
+      }
+    });
+    return () => onRegisterDriftHandler(null);
+  }, [onRegisterDriftHandler, videoRef]);
 
   // Silent native audio safety net: detect if Chromium silently dropped unsupported audio (e.g. unknown MKV/MP4 codec)
   useEffect(() => {
     if (!isPlaying || audioEngineMode !== 'native' || !currentFileObj) return;
     const hasAudioTrack = (mediaInfo?.audioTracks?.length || 0) > 0;
-    if (!hasAudioTrack) return;
+    if (!hasAudioTrack || audioFallbackBlockedRef.current) return;
 
     const timer = setTimeout(() => {
       const video = videoRef.current;
-      if (!video || video.paused || video.currentTime < 0.35) return;
+      if (!video || video.paused || video.muted || isMutedRef.current || pendingAutoplayUnmuteRef.current || video.currentTime < 0.35) return;
+      if (audioEngineModeRef.current !== 'native' || activeFileRef.current !== currentFileObj) return;
       if (typeof video.webkitAudioDecodedByteCount === 'number' && video.webkitAudioDecodedByteCount === 0) {
         console.log('[VLC Core] Browser decoded 0 audio bytes; engaging VLC WASM Audio Decoder automatically');
-        audioEngineModeRef.current = 'vlc-wasm';
-        setAudioEngineMode('vlc-wasm');
+        setAudioModeSync('vlc-wasm');
+        video.muted = true;
         vlcAudioEngineRef.current.configure({
           file: currentFileObj,
           audioIndex: selectedAudioTrackIndex,
@@ -307,16 +370,15 @@ export default function VideoPlayer({
           enabled: true,
         });
         vlcAudioEngineRef.current.ensureResumed().then(() => {
-          vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate);
+          if (videoRef.current && !videoRef.current.paused && audioEngineModeRef.current === 'vlc-wasm') {
+            vlcAudioEngineRef.current.startAt(videoRef.current.currentTime, videoRef.current.playbackRate);
+          }
         });
-        if (onShowToast) {
-          onShowToast('🎧 Engaged VLC WASM Audio Decoder for unsupported audio track');
-        }
       }
     }, 1800);
 
     return () => clearTimeout(timer);
-  }, [isPlaying, audioEngineMode, currentFileObj, mediaInfo, selectedAudioTrackIndex, duration, videoRef, onShowToast]);
+  }, [isPlaying, audioEngineMode, currentFileObj, mediaInfo, selectedAudioTrackIndex, duration, videoRef, setAudioModeSync]);
 
   // Register external change video trigger
   useEffect(() => {
@@ -546,8 +608,9 @@ export default function VideoPlayer({
     const useWasm = Boolean(currentFileObj) && (!isNativeSupported || (index > 0 && !hasNativeApiSwitch));
 
     if (useWasm) {
-      audioEngineModeRef.current = 'vlc-wasm';
-      setAudioEngineMode('vlc-wasm');
+      audioFallbackBlockedRef.current = false;
+      setAudioModeSync('vlc-wasm');
+      if (video) video.muted = true;
       vlcAudioEngineRef.current.configure({
         file: currentFileObj,
         audioIndex: index,
@@ -555,14 +618,14 @@ export default function VideoPlayer({
         enabled: true,
       });
       if (video && !video.paused) {
-        vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate);
+        vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate, true);
       } else {
         vlcAudioEngineRef.current.fetchChunk(video?.currentTime || 0).catch(() => { });
       }
     } else {
-      audioEngineModeRef.current = 'native';
-      setAudioEngineMode('native');
+      setAudioModeSync('native');
       vlcAudioEngineRef.current.configure({ enabled: false });
+      if (video) video.muted = pendingAutoplayUnmuteRef.current ? true : isMutedRef.current;
     }
 
     if (track && onShowToast) {
@@ -570,16 +633,17 @@ export default function VideoPlayer({
         `🔊 Audio: ${track.name} (${track.codecName} • ${track.channelString})${useWasm ? ' via VLC WASM' : ''}`
       );
     }
-  }, [mediaInfo, currentFileObj, duration, videoRef, onShowToast]);
+  }, [mediaInfo, currentFileObj, duration, videoRef, onShowToast, setAudioModeSync]);
 
   const handleToggleAudioEngineMode = useCallback(() => {
     if (!currentFileObj) return;
     const video = videoRef.current;
-    const nextMode = audioEngineMode === 'vlc-wasm' ? 'native' : 'vlc-wasm';
-    audioEngineModeRef.current = nextMode;
-    setAudioEngineMode(nextMode);
+    const nextMode = audioEngineModeRef.current === 'vlc-wasm' ? 'native' : 'vlc-wasm';
+    setAudioModeSync(nextMode);
 
     if (nextMode === 'vlc-wasm') {
+      audioFallbackBlockedRef.current = false;
+      if (video) video.muted = true;
       vlcAudioEngineRef.current.configure({
         file: currentFileObj,
         audioIndex: selectedAudioTrackIndex,
@@ -587,16 +651,17 @@ export default function VideoPlayer({
         enabled: true,
       });
       if (video && !video.paused) {
-        vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate);
+        vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate, true);
       } else {
         vlcAudioEngineRef.current.fetchChunk(video?.currentTime || 0).catch(() => { });
       }
       if (onShowToast) onShowToast('🎧 Switched to VLC WASM Universal Audio Decoder');
     } else {
       vlcAudioEngineRef.current.configure({ enabled: false });
+      if (video) video.muted = pendingAutoplayUnmuteRef.current ? true : isMutedRef.current;
       if (onShowToast) onShowToast('Switched to Browser Direct Audio Pass-Through');
     }
-  }, [audioEngineMode, currentFileObj, selectedAudioTrackIndex, duration, mediaInfo, videoRef, onShowToast]);
+  }, [currentFileObj, selectedAudioTrackIndex, duration, mediaInfo, videoRef, onShowToast, setAudioModeSync]);
 
   // Streaming MSE Remux for multi-GB MKV files rejected natively (e.g. H.264/HEVC + E-AC-3/DTS/TrueHD)
   const startVlcMseStreaming = useCallback(async (file, info) => {
@@ -622,8 +687,8 @@ export default function VideoPlayer({
     // Ensure VLC WASM audio engine is enabled for the active audio track
     const audioIdx = selectedAudioTrackIndex || 0;
     if ((info.audioTracks?.length || 0) > 0) {
-      audioEngineModeRef.current = 'vlc-wasm';
-      setAudioEngineMode('vlc-wasm');
+      setAudioModeSync('vlc-wasm');
+      videoEl.muted = true;
       vlcAudioEngineRef.current.configure({
         file,
         audioIndex: audioIdx,
@@ -720,8 +785,9 @@ export default function VideoPlayer({
       }
       activeObjectUrlRef.current = remuxedUrl;
       setVideoSrc(remuxedUrl);
-      setAudioEngineMode('native');
+      setAudioModeSync('native');
       vlcAudioEngineRef.current.configure({ enabled: false });
+      if (videoRef.current) videoRef.current.muted = pendingAutoplayUnmuteRef.current ? true : isMutedRef.current;
       setRemuxState({ active: false, progress: 100, message: '' });
 
       if (onShowToast) onShowToast('✅ VLC Core successfully prepared stream for playback!');
@@ -753,7 +819,11 @@ export default function VideoPlayer({
       activeObjectUrlRef.current = null;
     }
 
+    // Pre-unlock film AudioContext inside the real file-picker / drop user activation
+    unlockFilmAudioContext();
     hasAttemptedRemuxRef.current = false;
+    audioFallbackBlockedRef.current = false;
+    pendingAutoplayUnmuteRef.current = false;
     setVideoError(null);
     setRemuxState({ active: false, progress: 0, message: '' });
     sampleDurationRef.current = null;
@@ -763,8 +833,12 @@ export default function VideoPlayer({
     // Reset track & subtitle state cleanly for new movie
     setMediaInfo(null);
     setSelectedAudioTrackIndex(0);
-    setAudioEngineMode('native');
+    setAudioModeSync('native');
     vlcAudioEngineRef.current.configure({ enabled: false });
+    if (videoRef.current) {
+      videoRef.current.muted = isMutedRef.current;
+      videoRef.current.playbackRate = 1.0;
+    }
     embeddedSubCacheRef.current.clear();
     setImportedSubtitles([]);
     setActiveSubtitleId('off');
@@ -816,16 +890,25 @@ export default function VideoPlayer({
           );
 
           if (needsWasmAudio) {
-            audioEngineModeRef.current = 'vlc-wasm';
-            setAudioEngineMode('vlc-wasm');
+            setAudioModeSync('vlc-wasm');
+            const liveVideo = videoRef.current;
+            if (liveVideo) liveVideo.muted = true;
+            const resolvedDur = (liveVideo && isFinite(liveVideo.duration) && liveVideo.duration > 0)
+              ? liveVideo.duration
+              : (parsed.duration || 0);
             vlcAudioEngineRef.current.configure({
               file,
               audioIndex: defaultAudioIdx,
-              duration: parsed.duration || 0,
+              duration: resolvedDur,
               enabled: true,
             });
-            // Pre-warm VLC WASM core and chunk 0 during projector startup animation!
-            vlcAudioEngineRef.current.fetchChunk(0).catch(() => { });
+            // If playback already started while header was parsing, lock audio in immediately!
+            if (liveVideo && !liveVideo.paused) {
+              vlcAudioEngineRef.current.startAt(liveVideo.currentTime, liveVideo.playbackRate, true);
+            } else {
+              // Pre-warm VLC WASM core and chunk 0 during projector startup animation!
+              vlcAudioEngineRef.current.fetchChunk(0).catch(() => { });
+            }
           }
 
           // Auto-load default/forced embedded text subtitle on small files only;
@@ -862,7 +945,7 @@ export default function VideoPlayer({
 
     mediaInfoPromiseRef.current = parseTask;
     await parseTask;
-  }, [onShowToast, triggerProjectorStartup, handleImportSubtitleFile, handleSelectEmbeddedSubtitle]);
+  }, [onShowToast, triggerProjectorStartup, handleImportSubtitleFile, handleSelectEmbeddedSubtitle, setAudioModeSync, videoRef]);
 
   // Drag & Drop (Supports dropping BOTH movies AND .srt/.ass/.vtt subtitle files!)
   const handleDrop = (e) => {
@@ -953,7 +1036,7 @@ export default function VideoPlayer({
       vlcMseEngineRef.current.ensureBufferedAround(cur);
     }
 
-    if (audioEngineMode === 'vlc-wasm') {
+    if (audioEngineModeRef.current === 'vlc-wasm') {
       vlcAudioEngineRef.current.syncWithVideoClock(cur, !video.paused, video.playbackRate);
     }
 
@@ -969,6 +1052,16 @@ export default function VideoPlayer({
 
   const canControlPlayback = controlMode === 'co-op' || isHost;
 
+  const triggerPlayPauseOverlay = useCallback((action) => {
+    setPlayPausePopup(action);
+    setPlayPauseAnimKey((k) => k + 1);
+    if (playPauseTimerRef.current) clearTimeout(playPauseTimerRef.current);
+    playPauseTimerRef.current = setTimeout(() => {
+      setPlayPausePopup(null);
+      playPauseTimerRef.current = null;
+    }, 800);
+  }, []);
+
   // Play / Pause
   const togglePlay = useCallback(() => {
     const video = videoRef.current;
@@ -980,15 +1073,21 @@ export default function VideoPlayer({
     }
 
     if (video.paused) {
-      if (audioEngineMode === 'vlc-wasm') {
+      unlockFilmAudioContext();
+      video.playbackRate = 1.0;
+      const mode = audioEngineModeRef.current;
+      if (mode === 'vlc-wasm') {
         vlcAudioEngineRef.current.ensureContext();
+      } else if (pendingAutoplayUnmuteRef.current) {
+        pendingAutoplayUnmuteRef.current = false;
+        video.muted = isMutedRef.current;
       }
       video.play()
         .then(() => {
           setIsPlaying(true);
           setVideoError(null);
           triggerPlayPauseOverlay('play');
-          if (audioEngineMode === 'vlc-wasm') {
+          if (audioEngineModeRef.current === 'vlc-wasm') {
             vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate);
           }
           if (!isApplyingRemote.current && onPlaybackAction) {
@@ -998,7 +1097,9 @@ export default function VideoPlayer({
         .catch((err) => {
           console.warn('Playback play() failed:', err);
           if (err.name === 'NotAllowedError') {
-            if (onShowToast) onShowToast('Autoplay blocked by browser. Click video to play.');
+            pendingAutoplayUnmuteRef.current = true;
+            video.muted = true;
+            video.play().then(() => setIsPlaying(true)).catch(() => { });
           } else if (currentFileObj && !hasAttemptedRemuxRef.current) {
             hasAttemptedRemuxRef.current = true;
             runVlcRemux(currentFileObj, mediaInfo);
@@ -1008,9 +1109,10 @@ export default function VideoPlayer({
         });
     } else {
       video.pause();
+      video.playbackRate = 1.0;
       setIsPlaying(false);
       triggerPlayPauseOverlay('pause');
-      if (audioEngineMode === 'vlc-wasm') {
+      if (audioEngineModeRef.current === 'vlc-wasm') {
         vlcAudioEngineRef.current.pause();
       }
       if (!isApplyingRemote.current && onPlaybackAction) {
@@ -1018,8 +1120,8 @@ export default function VideoPlayer({
       }
     }
   }, [
-    videoRef, videoSrc, canControlPlayback, audioEngineMode, onShowToast,
-    onPlaybackAction, currentFileObj, mediaInfo, runVlcRemux
+    videoRef, videoSrc, canControlPlayback, onShowToast,
+    onPlaybackAction, currentFileObj, mediaInfo, runVlcRemux, triggerPlayPauseOverlay
   ]);
 
   // OSD Triggers
@@ -1045,16 +1147,6 @@ export default function VideoPlayer({
     }, 1000);
   }, []);
 
-  const triggerPlayPauseOverlay = useCallback((action) => {
-    setPlayPausePopup(action);
-    setPlayPauseAnimKey((k) => k + 1);
-    if (playPauseTimerRef.current) clearTimeout(playPauseTimerRef.current);
-    playPauseTimerRef.current = setTimeout(() => {
-      setPlayPausePopup(null);
-      playPauseTimerRef.current = null;
-    }, 800);
-  }, []);
-
   useEffect(() => {
     return () => {
       if (volumePopupTimerRef.current) clearTimeout(volumePopupTimerRef.current);
@@ -1078,11 +1170,12 @@ export default function VideoPlayer({
     if (!isFinite(newTime)) return;
 
     setCurrentTime(newTime);
+    video.playbackRate = 1.0;
     video.currentTime = newTime;
 
-    if (audioEngineMode === 'vlc-wasm') {
+    if (audioEngineModeRef.current === 'vlc-wasm') {
       if (!video.paused) {
-        vlcAudioEngineRef.current.startAt(newTime, video.playbackRate);
+        vlcAudioEngineRef.current.startAt(newTime, 1.0, true);
       } else {
         vlcAudioEngineRef.current.fetchChunk(newTime).catch(() => { });
       }
@@ -1093,7 +1186,7 @@ export default function VideoPlayer({
     if (!isApplyingRemote.current && onPlaybackAction) {
       onPlaybackAction('seek', newTime);
     }
-  }, [videoRef, videoSrc, canControlPlayback, duration, audioEngineMode, onShowToast, onPlaybackAction, triggerSeekOverlay]);
+  }, [videoRef, videoSrc, canControlPlayback, duration, onShowToast, onPlaybackAction, triggerSeekOverlay]);
 
   // Seeker Click
   const handleSeekClick = (e) => {
@@ -1112,11 +1205,12 @@ export default function VideoPlayer({
     if (!isFinite(targetTime)) return;
 
     setCurrentTime(targetTime);
+    video.playbackRate = 1.0;
     video.currentTime = targetTime;
 
-    if (audioEngineMode === 'vlc-wasm') {
+    if (audioEngineModeRef.current === 'vlc-wasm') {
       if (!video.paused) {
-        vlcAudioEngineRef.current.startAt(targetTime, video.playbackRate);
+        vlcAudioEngineRef.current.startAt(targetTime, 1.0, true);
       } else {
         vlcAudioEngineRef.current.fetchChunk(targetTime).catch(() => { });
       }
@@ -1143,8 +1237,7 @@ export default function VideoPlayer({
   // Volume & Mute
   const handleVolumeChange = (e) => {
     const val = parseFloat(e.target.value);
-    autoMutedByPolicyRef.current = false;
-    setIsAutoMutedByPolicy(false);
+    pendingAutoplayUnmuteRef.current = false;
     setVolume(val);
     const muted = val === 0;
     setIsMuted(muted);
@@ -1153,8 +1246,7 @@ export default function VideoPlayer({
 
   const toggleMute = useCallback(() => {
     const newMuted = !isMuted;
-    autoMutedByPolicyRef.current = false;
-    setIsAutoMutedByPolicy(false);
+    pendingAutoplayUnmuteRef.current = false;
     setIsMuted(newMuted);
     let targetVol = volume;
     if (!newMuted && volume === 0) {
@@ -1165,8 +1257,7 @@ export default function VideoPlayer({
   }, [isMuted, volume, triggerVolumeOverlay]);
 
   const adjustVolume = useCallback((delta) => {
-    autoMutedByPolicyRef.current = false;
-    setIsAutoMutedByPolicy(false);
+    pendingAutoplayUnmuteRef.current = false;
     setVolume((prevVol) => {
       const current = isMuted ? 0 : prevVol;
       let newVol = Math.round((current + delta) * 100) / 100;
@@ -1235,49 +1326,58 @@ export default function VideoPlayer({
     };
   }, [onFullscreenChange]);
 
-  // Remote Action Handling
+  // Remote Action Handling (never depend on audioEngineMode so switching tracks never replays stale actions!)
   useEffect(() => {
     if (!remoteAction || !videoRef.current) return;
-    const video = videoRef.current;
+    if (remoteAction.actionId && lastRemoteActionIdRef.current === remoteAction.actionId) return;
+    lastRemoteActionIdRef.current = remoteAction.actionId || null;
 
+    const video = videoRef.current;
     isApplyingRemote.current = true;
-    const targetTime = remoteAction.time;
+    const targetTime = Math.max(0, Number(remoteAction.time) || 0);
     const mode = audioEngineModeRef.current;
-    const snapTolerance = remoteAction.isResync ? 0.08 : 0.4;
+    const snapTolerance = remoteAction.isResync ? 0.08 : 0.35;
+
+    video.playbackRate = 1.0;
 
     if (remoteAction.type === 'seek') {
       setCurrentTime(targetTime);
       video.currentTime = targetTime;
       if (mode === 'vlc-wasm' && !video.paused) {
-        vlcAudioEngineRef.current.startAt(targetTime, video.playbackRate);
+        vlcAudioEngineRef.current.startAt(targetTime, 1.0, true);
+      } else if (mode === 'vlc-wasm') {
+        vlcAudioEngineRef.current.fetchChunk(targetTime).catch(() => { });
       }
     } else if (remoteAction.type === 'play') {
       if (Math.abs(video.currentTime - targetTime) > snapTolerance) {
         setCurrentTime(targetTime);
         video.currentTime = targetTime;
       }
+      if (mode === 'vlc-wasm') {
+        vlcAudioEngineRef.current.ensureContext();
+      } else {
+        video.muted = pendingAutoplayUnmuteRef.current ? true : isMutedRef.current;
+      }
       video.play()
-        .then(async () => {
+        .then(() => {
           setIsPlaying(true);
           triggerPlayPauseOverlay('play');
-          if (mode === 'vlc-wasm') {
-            await vlcAudioEngineRef.current.ensureResumed();
-            await vlcAudioEngineRef.current.startAt(video.currentTime, video.playbackRate);
+          if (audioEngineModeRef.current === 'vlc-wasm') {
+            vlcAudioEngineRef.current.startAt(video.currentTime, 1.0, Boolean(remoteAction.isResync));
           }
         })
         .catch((err) => {
           console.warn('Remote play blocked by browser:', err);
           if (err.name === 'NotAllowedError') {
-            autoMutedByPolicyRef.current = true;
-            setIsAutoMutedByPolicy(true);
+            // Silently keep video visually locked in sync and restore sound automatically on next interaction (zero pop-ups)
+            pendingAutoplayUnmuteRef.current = true;
             video.muted = true;
-            setIsMuted(true);
             video.play().then(() => setIsPlaying(true)).catch(() => { });
-            if (onShowToast) onShowToast('🔇 Autoplay muted by browser — click anywhere to restore film audio');
           }
         });
     } else if (remoteAction.type === 'pause') {
       video.currentTime = targetTime;
+      setCurrentTime(targetTime);
       video.pause();
       setIsPlaying(false);
       triggerPlayPauseOverlay('pause');
@@ -1291,7 +1391,7 @@ export default function VideoPlayer({
     }, 350);
 
     return () => clearTimeout(t);
-  }, [remoteAction, audioEngineMode, videoRef, onShowToast, triggerPlayPauseOverlay]);
+  }, [remoteAction, videoRef, triggerPlayPauseOverlay]);
 
   // Keyboard Shortcuts: Space, Arrows, M, F, plus VLC G/H (Subtitle Sync), V (Cycle Subtitles), B (Cycle Audio)
   useEffect(() => {
@@ -1424,13 +1524,6 @@ export default function VideoPlayer({
 
   const activeAudioTrack = mediaInfo?.audioTracks?.[selectedAudioTrackIndex];
   const totalSubCount = (mediaInfo?.subtitleTracks?.length || 0) + importedSubtitles.length;
-  const showAudioUnlockPill = Boolean(
-    videoSrc &&
-    !videoError &&
-    !remuxState.active &&
-    isPlaying &&
-    ((audioEngineMode === 'vlc-wasm' && !isMuted && isAudioSuspended) || isAutoMutedByPolicy)
-  );
   const controlsAreVisible = Boolean(activeMenu || (isBottomBarHovered && (!isFullscreen || isCursorActive)));
   const isTopBarVisible = Boolean(isTopBarHovered && (!isFullscreen || isCursorActive || activeMenu));
   const isControlsHidden = Boolean(
@@ -1574,22 +1667,6 @@ export default function VideoPlayer({
           />
         )}
 
-        {/* Click-to-enable Film Audio Recovery Pill (shown if partner triggered playback before local audio gesture) */}
-        {showAudioUnlockPill && (
-          <button
-            type="button"
-            className="film-audio-unlock-pill"
-            onClick={(e) => {
-              e.stopPropagation();
-              recoverFilmAudio();
-            }}
-            title="Browser paused film sound until interaction — click to enable sound"
-          >
-            <VolumeX size={16} />
-            <span>Click to Enable Film Audio</span>
-          </button>
-        )}
-
         {/* Top Bar inside Video Player */}
         {videoSrc && !videoError && (
           <div
@@ -1643,8 +1720,8 @@ export default function VideoPlayer({
                   }}
                   title={partnerPresent ? 'Resync playback with your partner' : 'Resync with partner'}
                 >
-                  <RotateCw size={13} color="#FFE8A3" />
-                  <span>Resync</span>
+                  <RotateCw size={13} color="#FFE8A3" className={isResyncing ? 'spin' : ''} />
+                  <span>{isResyncing ? 'Syncing...' : 'Resync'}</span>
                 </button>
               )}
 
@@ -1680,13 +1757,13 @@ export default function VideoPlayer({
               if (isMseMode && videoRef.current) {
                 vlcMseEngineRef.current.ensureBufferedAround(videoRef.current.currentTime);
               }
-              if (audioEngineMode === 'vlc-wasm' && videoRef.current) {
+              if (audioEngineModeRef.current === 'vlc-wasm' && videoRef.current) {
                 vlcAudioEngineRef.current.startAt(videoRef.current.currentTime, videoRef.current.playbackRate);
               }
             }}
             onPause={() => {
               setIsPlaying(false);
-              if (audioEngineMode === 'vlc-wasm') {
+              if (audioEngineModeRef.current === 'vlc-wasm') {
                 vlcAudioEngineRef.current.pause();
               }
             }}
@@ -1696,7 +1773,7 @@ export default function VideoPlayer({
               if (isMseMode) {
                 vlcMseEngineRef.current.ensureBufferedAround(v.currentTime, true);
               }
-              if (audioEngineMode === 'vlc-wasm') {
+              if (audioEngineModeRef.current === 'vlc-wasm') {
                 if (!v.paused) {
                   vlcAudioEngineRef.current.startAt(v.currentTime, v.playbackRate);
                 } else {
@@ -1711,7 +1788,7 @@ export default function VideoPlayer({
               if (isMseMode) {
                 vlcMseEngineRef.current.ensureBufferedAround(v.currentTime, true);
               }
-              if (audioEngineMode === 'vlc-wasm') {
+              if (audioEngineModeRef.current === 'vlc-wasm') {
                 if (!v.paused) {
                   vlcAudioEngineRef.current.syncWithVideoClock(v.currentTime, true, v.playbackRate);
                 } else {
@@ -1967,6 +2044,23 @@ export default function VideoPlayer({
               </div>
 
               <div className="controls-right">
+                {/* Quick Resync Button (always easy to find in fullscreen and windowed mode) */}
+                {onManualResync && (
+                  <button
+                    type="button"
+                    className={`ctrl-resync-pill ${isResyncing ? 'is-syncing' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onManualResync();
+                    }}
+                    title={partnerPresent ? 'Resync playback with your partner' : 'Resync with partner'}
+                    aria-label="Resync playback with partner"
+                  >
+                    <RotateCw size={14} className={isResyncing ? 'spin' : ''} />
+                    <span className="ctrl-resync-label">{isResyncing ? 'Syncing' : 'Resync'}</span>
+                  </button>
+                )}
+
                 {/* VLC Audio Track & WASM Decoder Menu */}
                 <div className="track-menu-wrapper">
                   <button

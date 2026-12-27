@@ -10,6 +10,7 @@ import InfoModal from './components/InfoModal';
 import AppPreloader from './components/AppPreloader';
 import CinemaTransition from './components/CinemaTransition';
 import { syncEngine } from './services/syncEngine';
+import { unlockFilmAudioContext } from './vlc/vlcAudioEngine';
 
 function formatTime(seconds) {
   if (!isFinite(seconds) || seconds === null || seconds < 0) return '00:00';
@@ -183,6 +184,7 @@ export default function App() {
   const [currentVideoTime, setCurrentVideoTime] = useState(0);
   const [remoteAction, setRemoteAction] = useState(null);
   const [drift, setDrift] = useState(0);
+  const [isResyncing, setIsResyncing] = useState(false);
 
   const [isChatCollapsed, setIsChatCollapsed] = useState(false);
   const [isInfoModalOpen, setIsInfoModalOpen] = useState(false);
@@ -208,6 +210,13 @@ export default function App() {
 
   const videoRef = useRef(null);
   const changeVideoTriggerRef = useRef(null);
+  const driftHandlerRef = useRef(null);
+  const currentUserRef = useRef(null);
+  const usersRef = useRef([]);
+  const resyncTimerRef = useRef(null);
+
+  useEffect(() => { currentUserRef.current = currentUser; }, [currentUser]);
+  useEffect(() => { usersRef.current = users; }, [users]);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
 
@@ -360,10 +369,15 @@ export default function App() {
         ]);
       },
       onVideoAction: (action) => {
-        setRemoteAction(action);
+        const stamped = action.actionId
+          ? action
+          : { ...action, actionId: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` };
+        setRemoteAction(stamped);
         const name = action.senderName || 'Partner';
         const formatted = formatTime(action.time);
-        if (action.type === 'play') {
+        if (action.isResync) {
+          showToast(`🔄 Synced with ${name} at ${formatted}`, { category: 'seek', duration: 2200 });
+        } else if (action.type === 'play') {
           showToast(`${name} resumed playback`, { category: 'playback' });
         } else if (action.type === 'pause') {
           showToast(`${name} paused at ${formatted}`, { category: 'playback' });
@@ -374,16 +388,25 @@ export default function App() {
         }
       },
       onHeartbeat: (data) => {
-        if (!videoRef.current) return;
-        const localTime = videoRef.current.currentTime;
+        const video = videoRef.current;
+        if (!video || (!video.currentSrc && !video.src) || !data?.hasVideo) return;
+
+        const localTime = video.currentTime;
         const currentDiff = localTime - data.time;
         setDrift(currentDiff);
 
-        // Tighter drift correction: if drift > 1.1s and remote is playing, snap smoothly to partner time
-        if (Math.abs(currentDiff) > 1.1 && data.playing && !videoRef.current.paused) {
-          console.log(`Auto-correcting drift: ${currentDiff.toFixed(2)}s`);
+        // Single-authority lock: prevent two viewers from ping-pong chasing each other!
+        // Guests follow the host's clock; if no host has a video loaded, peers follow the smallest socketId.
+        const myUser = currentUserRef.current;
+        const amHost = Boolean(myUser?.isHost);
+        const hostUser = usersRef.current.find((u) => u.isHost);
+        const hostHasVideo = Boolean(hostUser?.fileInfo);
+        const shouldFollow =
+          !amHost && (data.isHost || (!hostHasVideo && syncEngine.socket?.id > data.senderId));
+
+        if (shouldFollow && data.playing && !video.paused && driftHandlerRef.current) {
           syncEngine.runProgrammaticUpdate(() => {
-            videoRef.current.currentTime = data.time;
+            driftHandlerRef.current(data.time, currentDiff);
           });
         }
       },
@@ -426,29 +449,45 @@ export default function App() {
         }
       },
       onResyncNotice: (msg) => {
+        setIsResyncing(false);
+        if (resyncTimerRef.current) {
+          clearTimeout(resyncTimerRef.current);
+          resyncTimerRef.current = null;
+        }
         if (msg) showToast(`🔄 ${msg}`);
+      },
+      onResyncApplied: () => {
+        setIsResyncing(false);
+        if (resyncTimerRef.current) {
+          clearTimeout(resyncTimerRef.current);
+          resyncTimerRef.current = null;
+        }
       },
     });
 
     // Provide local state on peer resync request (only if a video is actually loaded)
     syncEngine.onLocalStateRequested = () => {
       const v = videoRef.current;
-      if (!v || !v.src || v.readyState === 0) return null;
+      if (!v || (!v.currentSrc && !v.src) || v.readyState === 0) return null;
       return {
         time: v.currentTime,
         playing: !v.paused,
       };
     };
 
-    // Global user gesture listener to unlock Web Audio API and voice playback
+    // Global user gesture listener to silently pre-unlock Web Audio API & film AudioContext
     const unlockAudio = () => {
       syncEngine.resumeAudio();
+      unlockFilmAudioContext();
     };
+    window.addEventListener('pointerdown', unlockAudio, { passive: true });
     window.addEventListener('click', unlockAudio, { passive: true });
     window.addEventListener('keydown', unlockAudio, { passive: true });
     window.addEventListener('touchstart', unlockAudio, { passive: true });
 
     return () => {
+      if (resyncTimerRef.current) clearTimeout(resyncTimerRef.current);
+      window.removeEventListener('pointerdown', unlockAudio);
       window.removeEventListener('click', unlockAudio);
       window.removeEventListener('keydown', unlockAudio);
       window.removeEventListener('touchstart', unlockAudio);
@@ -618,6 +657,8 @@ export default function App() {
   // Join Room Handler
   const handleJoinRoom = async (targetRoomId, username, initialMode = null) => {
     try {
+      // Pre-unlock film AudioContext during the real Create/Join Room click gesture
+      unlockFilmAudioContext();
       const response = await syncEngine.joinRoom(targetRoomId, username, initialMode);
       setRoomId(response.roomId);
       setCurrentUser(response.currentUser);
@@ -636,12 +677,14 @@ export default function App() {
       const newUrl = `${window.location.pathname}?room=${response.roomId}`;
       window.history.pushState({ path: newUrl }, '', newUrl);
 
-      // Start periodic heartbeat
+      // Start periodic heartbeat (every 2s, includes whether a video is loaded)
       syncEngine.startHeartbeat(() => {
-        if (!videoRef.current) return null;
+        const v = videoRef.current;
+        if (!v || (!v.currentSrc && !v.src)) return null;
         return {
-          time: videoRef.current.currentTime,
-          playing: !videoRef.current.paused,
+          time: v.currentTime,
+          playing: !v.paused,
+          hasVideo: v.readyState > 0,
         };
       });
 
@@ -650,8 +693,8 @@ export default function App() {
         setInsecureContextNotice(syncEngine.getHttpsSwitchUrl());
       }
 
-      // Initialize voice chat connection with users in the room
-      syncEngine.initVoiceChat(response.users).catch(err => {
+      // Initialize voice chat connection with users in the room (lazy mic avoids Bluetooth A2DP->HFP audio drop in PTT mode!)
+      syncEngine.initVoiceChat(response.users, { eagerMic: voiceModeRef.current === 'open' }).catch(err => {
         console.warn('Voice chat initialization notice:', err);
       });
 
@@ -704,6 +747,12 @@ export default function App() {
       showToast('Waiting for your partner to join the room before resyncing.');
       return;
     }
+    setIsResyncing(true);
+    if (resyncTimerRef.current) clearTimeout(resyncTimerRef.current);
+    resyncTimerRef.current = setTimeout(() => {
+      setIsResyncing(false);
+      resyncTimerRef.current = null;
+    }, 1800);
     showToast('🔄 Syncing playback with partner...');
     syncEngine.requestResync();
   };
@@ -777,10 +826,12 @@ export default function App() {
                 controlMode={controlMode}
                 onToggleControlMode={handleToggleControlMode}
                 onRegisterChangeVideoTrigger={(fn) => { changeVideoTriggerRef.current = fn; }}
+                onRegisterDriftHandler={(fn) => { driftHandlerRef.current = fn; }}
                 onSendMessage={handleSendMessage}
                 onSendReaction={handleSendReaction}
                 onSeekToTime={handleSeekToTime}
                 onManualResync={handleManualResync}
+                isResyncing={isResyncing}
                 partnerPresent={partnerPresent}
                 toasts={toasts}
                 onDismissToast={dismissToast}
@@ -797,6 +848,7 @@ export default function App() {
                 myFileInfo={myFileInfo}
                 partnerPresent={partnerPresent}
                 onManualResync={handleManualResync}
+                isResyncing={isResyncing}
                 onChangeVideo={() => changeVideoTriggerRef.current?.()}
               />
             </section>

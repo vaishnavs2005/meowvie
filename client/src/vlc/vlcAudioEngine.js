@@ -13,6 +13,32 @@ const GRID_SECONDS = 8;
 const SAMPLE_RATE = 48000;
 const MAX_CACHED_CHUNKS = 32; // ~4.2 minutes around playhead
 
+// Shared silent film AudioContext pre-unlocked on early room/file user gestures
+// so remote playback starts with sound immediately and zero pop-ups.
+let sharedUnlockedCtx = null;
+
+export function getFileIdentity(file) {
+  if (!file) return '';
+  return `${file.name}:${file.size}:${file.lastModified || 0}`;
+}
+
+export function unlockFilmAudioContext() {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    if (!sharedUnlockedCtx || sharedUnlockedCtx.state === 'closed') {
+      sharedUnlockedCtx = new AudioCtx({ sampleRate: SAMPLE_RATE });
+    }
+    if (sharedUnlockedCtx.state === 'suspended' || sharedUnlockedCtx.state === 'interrupted') {
+      sharedUnlockedCtx.resume().catch(() => {});
+    }
+    return sharedUnlockedCtx;
+  } catch (_) {
+    return null;
+  }
+}
+
 export class VlcAudioEngine {
   constructor() {
     this.ctx = null;
@@ -20,6 +46,7 @@ export class VlcAudioEngine {
     this.compressorNode = null;
 
     this.file = null;
+    this.fileIdentity = '';
     this.audioIndex = 0;
     this.duration = 0;
     this.enabled = false;
@@ -44,11 +71,18 @@ export class VlcAudioEngine {
     this.awaitingSeekDecode = false;
     this.pendingSeekBaseTime = 0;
 
-    // Grid-aligned chunk cache: blockIdx -> { blockIdx, startSec, endSec, duration, audioBuffer }
+    // Dead-sink / clock-stall watchdog state (e.g. Bluetooth HFP or OS audio route switch)
+    this._lastWatchdogCtxTime = -1;
+    this._lastWatchdogWallMs = 0;
+    this._lastWatchdogVideoTime = -1;
+    this._consecutiveDecodeErrors = 0;
+
+    // Grid-aligned chunk cache: `${audioIndex}:${blockIdx}` -> { blockIdx, startSec, endSec, duration, audioBuffer, left, right, sampleRate, frames }
     this.chunkCache = new Map();
     this.inFlightDecodes = new Map();
 
     this.onStateChange = null;
+    this.onFatalError = null;
     this._recoveringCtx = false;
     this._boundDeviceChange = () => {
       this.handleAudioDeviceChange();
@@ -62,39 +96,95 @@ export class VlcAudioEngine {
     this.getLiveVideoTime = fn;
   }
 
+  _bindAudioGraph(ctx) {
+    this.ctx = ctx;
+    this.compressorNode = ctx.createDynamicsCompressor();
+    this.compressorNode.threshold.setValueAtTime(-3, ctx.currentTime);
+    this.compressorNode.knee.setValueAtTime(12, ctx.currentTime);
+    this.compressorNode.ratio.setValueAtTime(8, ctx.currentTime);
+    this.compressorNode.attack.setValueAtTime(0.003, ctx.currentTime);
+    this.compressorNode.release.setValueAtTime(0.15, ctx.currentTime);
+
+    this.gainNode = ctx.createGain();
+    this.applyGain();
+
+    this.gainNode.connect(this.compressorNode);
+    this.compressorNode.connect(ctx.destination);
+
+    ctx.onstatechange = () => {
+      if (this.ctx !== ctx) return;
+      if ((ctx.state === 'suspended' || ctx.state === 'interrupted') && this.enabled && this.isPlaying) {
+        ctx.resume().catch(() => {});
+      }
+      this.notifyState();
+    };
+  }
+
   ensureContext() {
     if (!this.ctx || this.ctx.state === 'closed') {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return null;
-      const ctx = new AudioCtx({ sampleRate: SAMPLE_RATE });
-      this.ctx = ctx;
-
-      this.compressorNode = ctx.createDynamicsCompressor();
-      this.compressorNode.threshold.setValueAtTime(-3, ctx.currentTime);
-      this.compressorNode.knee.setValueAtTime(12, ctx.currentTime);
-      this.compressorNode.ratio.setValueAtTime(8, ctx.currentTime);
-      this.compressorNode.attack.setValueAtTime(0.003, ctx.currentTime);
-      this.compressorNode.release.setValueAtTime(0.15, ctx.currentTime);
-
-      this.gainNode = ctx.createGain();
-      this.applyGain();
-
-      this.gainNode.connect(this.compressorNode);
-      this.compressorNode.connect(ctx.destination);
-
-      ctx.onstatechange = () => {
-        if (this.ctx !== ctx) return;
-        if ((ctx.state === 'suspended' || ctx.state === 'interrupted') && this.enabled && this.isPlaying) {
-          ctx.resume().catch(() => {});
-        }
-        this.notifyState();
-      };
+      let ctx = null;
+      if (sharedUnlockedCtx && sharedUnlockedCtx.state !== 'closed') {
+        ctx = sharedUnlockedCtx;
+      } else {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return null;
+        ctx = new AudioCtx({ sampleRate: SAMPLE_RATE });
+        sharedUnlockedCtx = ctx;
+      }
+      this._bindAudioGraph(ctx);
     }
     if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
       this.ctx.resume().catch(() => {});
     }
     this.notifyState();
     return this.ctx;
+  }
+
+  /**
+   * Tear down and recreate AudioContext while keeping all decoded PCM buffers in cache.
+   * Heals dead/wedged OS audio sinks (common with Bluetooth HFP switches during voice calls).
+   */
+  async rebuildAudioContext() {
+    if (this._recoveringCtx) return false;
+    this._recoveringCtx = true;
+    try {
+      const wasPlaying = this.isPlaying;
+      const savedRate = this.playbackRate || 1.0;
+      const resumeSec = this.getLiveVideoTime ? this.getLiveVideoTime() : this.getEstimatedMediaTime();
+
+      this.generation++;
+      this.stopAllSources();
+      this.isPumping = false;
+      this.awaitingSeekDecode = false;
+      this._lastWatchdogCtxTime = -1;
+      this._lastWatchdogWallMs = 0;
+
+      for (const entry of this.chunkCache.values()) {
+        entry.audioBuffer = null;
+      }
+
+      const oldCtx = this.ctx;
+      this.ctx = null;
+      this.gainNode = null;
+      this.compressorNode = null;
+      if (oldCtx === sharedUnlockedCtx) {
+        sharedUnlockedCtx = null;
+      }
+      if (oldCtx && oldCtx.state !== 'closed') {
+        try {
+          await oldCtx.close();
+        } catch (_) {}
+      }
+
+      const ctx = await this.ensureResumed();
+      if (!ctx) return false;
+      if (this.enabled && wasPlaying) {
+        await this.startAt(resumeSec, savedRate, true);
+      }
+      return true;
+    } finally {
+      this._recoveringCtx = false;
+    }
   }
 
   notifyState() {
@@ -125,39 +215,16 @@ export class VlcAudioEngine {
 
   async handleAudioDeviceChange() {
     if (!this.enabled || !this.ctx || this._recoveringCtx) return;
-    this._recoveringCtx = true;
-    try {
-      const wasPlaying = this.isPlaying;
+    if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
+      await this.ctx.resume().catch(() => {});
+    }
+
+    // Rebuild AudioContext cleanly on hardware route switch (e.g. Bluetooth/mic activation) while keeping decoded PCM in cache!
+    if (this.ctx.state !== 'running') {
+      await this.rebuildAudioContext();
+    } else if (this.isPlaying && this.activeSources.size === 0 && !this.isPumping && !this.awaitingSeekDecode) {
       const resumeSec = this.getLiveVideoTime ? this.getLiveVideoTime() : this.getEstimatedMediaTime();
-
-      if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
-        await this.ctx.resume().catch(() => {});
-      }
-
-      // Rebuild AudioContext cleanly on hardware route switch (e.g. Bluetooth/mic activation) while keeping decoded PCM in cache!
-      if (this.ctx.state !== 'running') {
-        this.generation++;
-        this.stopAllSources();
-        this.isPumping = false;
-        this.awaitingSeekDecode = false;
-        for (const entry of this.chunkCache.values()) {
-          entry.audioBuffer = null;
-        }
-        try {
-          await this.ctx.close();
-        } catch (_) {}
-        this.ctx = null;
-        this.gainNode = null;
-        this.compressorNode = null;
-        await this.ensureResumed();
-        if (wasPlaying) {
-          await this.startAt(resumeSec, 1.0);
-        }
-      } else if (wasPlaying && this.activeSources.size === 0 && !this.isPumping) {
-        await this.startAt(resumeSec, 1.0);
-      }
-    } finally {
-      this._recoveringCtx = false;
+      await this.startAt(resumeSec, this.playbackRate || 1.0, true);
     }
   }
 
@@ -182,10 +249,17 @@ export class VlcAudioEngine {
   }
 
   configure({ file, audioIndex = 0, duration = 0, enabled = false }) {
-    const trackChanged = this.file !== file || this.audioIndex !== audioIndex;
-    this.file = file;
+    const nextFile = file === undefined ? this.file : file;
+    const nextIdentity = getFileIdentity(nextFile);
+    const trackChanged = this.fileIdentity !== nextIdentity || this.file !== nextFile || this.audioIndex !== audioIndex;
+    this.file = nextFile;
+    this.fileIdentity = nextIdentity;
     this.audioIndex = audioIndex;
-    this.duration = duration || 0;
+    if (isFinite(duration) && duration > 0) {
+      this.duration = duration;
+    } else if (trackChanged) {
+      this.duration = 0;
+    }
     this.enabled = enabled;
 
     if (trackChanged) {
@@ -196,6 +270,9 @@ export class VlcAudioEngine {
       this.nextBlockIdx = 0;
       this.scheduledUntilMediaTime = 0;
       this.awaitingSeekDecode = false;
+      this._consecutiveDecodeErrors = 0;
+      this._lastWatchdogCtxTime = -1;
+      this._lastWatchdogWallMs = 0;
     }
 
     if (!enabled) {
@@ -253,38 +330,78 @@ export class VlcAudioEngine {
     }
 
     const key = this.getCacheKey(blockIdx);
+    const flightKey = `${this.fileIdentity}:${key}`;
     if (this.chunkCache.has(key)) {
       const hit = this.chunkCache.get(key);
       this.setCachedChunk(key, hit);
       return hit;
     }
 
-    if (this.inFlightDecodes.has(key)) {
-      const pending = await this.inFlightDecodes.get(key);
-      if (pending) return pending;
-      // If a prior generation's decode returned null, fall through to fresh decode for the active playhead
+    if (this.inFlightDecodes.has(flightKey)) {
+      try {
+        const pending = await this.inFlightDecodes.get(flightKey);
+        if (pending) return pending;
+      } catch (_) {
+        // Prior decode failed — fall through to fresh retry for active caller
+      }
     }
 
-    const trackIdentity = `${this.file.name}:${this.audioIndex}`;
+    const trackIdentity = `${this.fileIdentity}:${this.audioIndex}`;
+    const targetFile = this.file;
+    const targetAudioIndex = this.audioIndex;
     const promise = (async () => {
       this.notifyState();
       try {
-        const decoded = await vlcAudioWasmCore.decodeAudioSegment(
-          this.file,
-          this.audioIndex,
-          startSec,
-          GRID_SECONDS,
-          SAMPLE_RATE,
-          () => {
-            if (!this.enabled || `${this.file?.name}:${this.audioIndex}` !== trackIdentity) return true;
-            // Cancel only if playhead seeked far away (> 24s) from this block
-            if (this.isPlaying && Math.abs(startSec - this.pendingSeekBaseTime) > GRID_SECONDS * 3 && trackGen < this.generation) {
-              return true;
-            }
-            return false;
+        let decoded = null;
+        let lastErr = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (!this.enabled || `${this.fileIdentity}:${this.audioIndex}` !== trackIdentity) {
+            return null;
           }
-        );
+          try {
+            decoded = await vlcAudioWasmCore.decodeAudioSegment(
+              targetFile,
+              targetAudioIndex,
+              startSec,
+              GRID_SECONDS,
+              SAMPLE_RATE,
+              () => {
+                if (!this.enabled || `${this.fileIdentity}:${this.audioIndex}` !== trackIdentity) return true;
+                // Cancel only if playhead seeked far away (> 24s) from this block
+                if (this.isPlaying && Math.abs(startSec - this.pendingSeekBaseTime) > GRID_SECONDS * 3 && trackGen < this.generation) {
+                  return true;
+                }
+                return false;
+              }
+            );
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            console.warn(`[VLC Audio Engine] Decode attempt ${attempt + 1} failed for block ${blockIdx}:`, err);
+            if (attempt === 0) {
+              if (vlcAudioWasmCore.isFatalRuntimeError?.(err)) {
+                vlcAudioWasmCore.reset?.();
+              }
+              await new Promise((r) => setTimeout(r, 150));
+            }
+          }
+        }
+
+        if (lastErr) {
+          this._consecutiveDecodeErrors++;
+          if (this._consecutiveDecodeErrors >= 2 && this.onFatalError) {
+            this.onFatalError(lastErr, { blockIdx, audioIndex: targetAudioIndex });
+          }
+          return null;
+        }
+
+        this._consecutiveDecodeErrors = 0;
         if (!decoded || decoded.frames === 0) {
+          return null;
+        }
+
+        if (`${this.fileIdentity}:${this.audioIndex}` !== trackIdentity) {
           return null;
         }
 
@@ -310,12 +427,12 @@ export class VlcAudioEngine {
         this.setCachedChunk(key, entry);
         return entry;
       } finally {
-        this.inFlightDecodes.delete(key);
+        this.inFlightDecodes.delete(flightKey);
         this.notifyState();
       }
     })();
 
-    this.inFlightDecodes.set(key, promise);
+    this.inFlightDecodes.set(flightKey, promise);
     return promise;
   }
 
@@ -329,38 +446,50 @@ export class VlcAudioEngine {
 
   /**
    * Synchronize audio playback at exact media timestamp and playbackRate.
-   * Deduplicates rapid duplicate calls for the same seek target so decodes aren't canceled mid-flight.
+   * Claims generation synchronously BEFORE awaiting AudioContext resume so back-to-back calls
+   * (e.g. togglePlay + onPlay + remoteAction) never race or cut off active playback.
    */
-  async startAt(mediaTimeSec, playbackRate = 1.0) {
+  async startAt(mediaTimeSec, playbackRate = 1.0, force = false) {
     if (!this.enabled || !this.file) return;
-    const ctx = await this.ensureResumed();
-    if (!ctx) return;
 
+    const rate = playbackRate || 1.0;
     const targetStart = Math.max(0, mediaTimeSec + this.audioDelaySec);
 
-    // If an in-flight decode is already resolving for basically this exact seek target, do NOT cancel it!
-    if (
-      this.isPlaying &&
-      this.awaitingSeekDecode &&
-      Math.abs(targetStart - this.pendingSeekBaseTime) < 0.35
-    ) {
-      return;
+    if (!force && this.isPlaying) {
+      // If an in-flight decode is already resolving for this exact seek target, do NOT cancel it!
+      if (this.awaitingSeekDecode && Math.abs(targetStart - this.pendingSeekBaseTime) < 0.35) {
+        return;
+      }
+      // If healthy audio is already playing within 200ms at the same rate, keep playing seamlessly!
+      if (
+        this.activeSources.size > 0 &&
+        this.ctx &&
+        this.ctx.state === 'running' &&
+        Math.abs((this.playbackRate || 1.0) - rate) < 0.01 &&
+        Math.abs(this.getEstimatedMediaTime() - targetStart) < 0.2
+      ) {
+        return;
+      }
     }
 
     const myGen = ++this.generation;
     this.stopAllSources();
     this.isPlaying = true;
-    this.playbackRate = playbackRate || 1.0;
+    this.playbackRate = rate;
     this.isPumping = false;
     this.pendingSeekBaseTime = targetStart;
     this.awaitingSeekDecode = !this.findCachedBlockForTime(targetStart);
-
     this.nextBlockIdx = Math.max(0, Math.floor(targetStart / GRID_SECONDS));
     this.scheduledUntilMediaTime = targetStart;
     this.anchorMediaTime = targetStart;
-    this.anchorCtxTime = ctx.currentTime + 0.015;
 
-    await this.pumpPipeline(myGen, playbackRate, targetStart);
+    const ctx = await this.ensureResumed();
+    if (!ctx || !this.enabled || !this.isPlaying || myGen !== this.generation) {
+      return;
+    }
+
+    this.anchorCtxTime = ctx.currentTime + 0.015;
+    await this.pumpPipeline(myGen, rate, targetStart);
   }
 
   async pumpPipeline(gen, playbackRate = 1.0, initialSeekTime = null) {
@@ -433,11 +562,12 @@ export class VlcAudioEngine {
           this.anchorCtxTime = whenCtx;
         } else {
           // Subsequent seamless chunk placement relative to live anchor
+          const activeRate = this.playbackRate || rate;
           const mediaOffsetFromAnchor = entry.startSec - this.anchorMediaTime;
-          whenCtx = this.anchorCtxTime + (mediaOffsetFromAnchor / rate);
+          whenCtx = this.anchorCtxTime + (mediaOffsetFromAnchor / activeRate);
 
           if (whenCtx < now) {
-            const lateSec = (now - whenCtx) * rate;
+            const lateSec = (now - whenCtx) * activeRate;
             if (lateSec < entry.duration - 0.05) {
               offsetIntoBuffer = lateSec;
               whenCtx = now;
@@ -451,9 +581,10 @@ export class VlcAudioEngine {
           }
         }
 
+        const liveRate = this.playbackRate || rate;
         const src = ctx.createBufferSource();
         src.buffer = buffer;
-        src.playbackRate.value = rate;
+        src.playbackRate.value = liveRate;
         src.connect(this.gainNode);
         src.start(whenCtx, offsetIntoBuffer);
 
@@ -461,7 +592,7 @@ export class VlcAudioEngine {
         src.onended = () => {
           this.activeSources.delete(src);
           if (this.enabled && this.isPlaying && gen === this.generation) {
-            this.pumpPipeline(gen, rate);
+            this.pumpPipeline(gen, this.playbackRate || liveRate);
           }
         };
 
@@ -499,15 +630,59 @@ export class VlcAudioEngine {
       return;
     }
 
-    this.playbackRate = playbackRate || 1.0;
+    // Keep playbackRate synced cleanly on live nodes when drift micro-sync adjusts rate
+    const nextRate = playbackRate || 1.0;
+    const prevRate = this.playbackRate || 1.0;
+    if (Math.abs(nextRate - prevRate) > 0.005) {
+      if (this.ctx) {
+        const currentMedia = this.getEstimatedMediaTime();
+        this.anchorMediaTime = currentMedia;
+        this.anchorCtxTime = this.ctx.currentTime;
+      }
+      this.playbackRate = nextRate;
+      for (const src of this.activeSources) {
+        try {
+          src.playbackRate.setValueAtTime(nextRate, this.ctx?.currentTime || 0);
+        } catch (_) {
+          src.playbackRate.value = nextRate;
+        }
+      }
+    }
+
     if (this.ctx && (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted')) {
       this.ctx.resume().then(() => this.notifyState()).catch(() => {});
       this.notifyState();
     }
 
+    // Dead-sink clock watchdog: if ctx reports 'running' yet currentTime stops advancing
+    // while video moves forward (e.g. Bluetooth HFP or OS audio route glitch), rebuild silently!
+    if (this.ctx && this.ctx.state === 'running' && (this.activeSources.size > 0 || this._lastWatchdogCtxTime >= 0) && !this._recoveringCtx) {
+      const wallNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const ctxNow = this.ctx.currentTime;
+      if (this._lastWatchdogCtxTime < 0) {
+        this._lastWatchdogCtxTime = ctxNow;
+        this._lastWatchdogWallMs = wallNow;
+        this._lastWatchdogVideoTime = videoCurrentTime;
+      } else {
+        const wallElapsed = wallNow - this._lastWatchdogWallMs;
+        const videoAdvanced = Math.abs(videoCurrentTime - this._lastWatchdogVideoTime);
+        if (wallElapsed >= 650 && videoAdvanced >= 0.25) {
+          const ctxAdvanced = ctxNow - this._lastWatchdogCtxTime;
+          this._lastWatchdogCtxTime = ctxNow;
+          this._lastWatchdogWallMs = wallNow;
+          this._lastWatchdogVideoTime = videoCurrentTime;
+          if (ctxAdvanced < 0.01) {
+            console.warn('[VLC Audio Engine] Detected stalled AudioContext clock; rebuilding silently');
+            this.rebuildAudioContext();
+            return;
+          }
+        }
+      }
+    }
+
     // Recovery watchdog: if audio pipeline stalled silently with no active sources, restart cleanly
-    if (this.activeSources.size === 0 && !this.isPumping && !this.awaitingSeekDecode) {
-      this.startAt(videoCurrentTime, playbackRate);
+    if (this.activeSources.size === 0 && !this.isPumping && !this.awaitingSeekDecode && this._consecutiveDecodeErrors < 2) {
+      this.startAt(videoCurrentTime, nextRate);
       return;
     }
 
@@ -541,6 +716,8 @@ export class VlcAudioEngine {
     this.generation++;
     this.stopAllSources();
     this.isPumping = false;
+    this._lastWatchdogCtxTime = -1;
+    this._lastWatchdogWallMs = 0;
   }
 
   destroy() {
@@ -551,8 +728,14 @@ export class VlcAudioEngine {
       navigator.mediaDevices.removeEventListener('devicechange', this._boundDeviceChange);
     }
     if (this.ctx && this.ctx.state !== 'closed') {
-      this.ctx.close().catch(() => {});
+      const oldCtx = this.ctx;
       this.ctx = null;
+      this.gainNode = null;
+      this.compressorNode = null;
+      // Keep sharedUnlockedCtx alive across VideoPlayer remounts unless closing explicitly
+      if (oldCtx !== sharedUnlockedCtx) {
+        oldCtx.close().catch(() => {});
+      }
     }
   }
 }

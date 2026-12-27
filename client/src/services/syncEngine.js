@@ -66,8 +66,12 @@ class SyncEngine {
       onVoiceStream: () => {},
       onVoiceNotice: () => {},
       onResyncNotice: () => {},
+      onResyncApplied: () => {},
     };
     this._resyncRequestedAt = 0;
+    this._pendingResyncMap = new Map(); // requestId -> sentPerfMs
+    this._halfRttSec = 0;
+    this._pingTimer = null;
   }
 
   init(serverUrl = '') {
@@ -108,10 +112,28 @@ class SyncEngine {
         this.peerNextPlayTime = {};
       }
       this.callbacks.onConnect(this.socket.id);
+      this.measureRtt();
+      if (this._pingTimer) clearInterval(this._pingTimer);
+      this._pingTimer = setInterval(() => this.measureRtt(), 10000);
+    });
+
+    this.socket.on('sync_pong', ({ clientSentAt } = {}) => {
+      if (typeof clientSentAt === 'number') {
+        const rttMs = Math.max(0, performance.now() - clientSentAt);
+        const sampleHalfSec = Math.min(0.6, rttMs / 2000);
+        // Light EMA smoothing for stable latency compensation
+        this._halfRttSec = this._halfRttSec > 0
+          ? this._halfRttSec * 0.65 + sampleHalfSec * 0.35
+          : sampleHalfSec;
+      }
     });
 
     this.socket.on('disconnect', () => {
       console.log('⚡ Socket disconnected');
+      if (this._pingTimer) {
+        clearInterval(this._pingTimer);
+        this._pingTimer = null;
+      }
       this.callbacks.onDisconnect();
     });
 
@@ -137,7 +159,14 @@ class SyncEngine {
     });
 
     this.socket.on('partner_heartbeat', (data) => {
-      this.callbacks.onHeartbeat(data);
+      const compensatedTime = data?.playing
+        ? Math.max(0, (Number(data.time) || 0) + (this._halfRttSec || 0))
+        : Math.max(0, Number(data?.time) || 0);
+      this.callbacks.onHeartbeat({
+        ...data,
+        time: compensatedTime,
+        halfRttSec: this._halfRttSec || 0,
+      });
     });
 
     this.socket.on('partner_file_info', (data) => {
@@ -152,6 +181,7 @@ class SyncEngine {
           this.socket.emit('resync_broadcast_state', {
             roomId: this.roomId,
             targetUserId: data.requesterId,
+            requestId: data.requestId,
             time: state.time,
             playing: state.playing,
           });
@@ -159,6 +189,7 @@ class SyncEngine {
           this.socket.emit('resync_broadcast_state', {
             roomId: this.roomId,
             targetUserId: data.requesterId,
+            requestId: data.requestId,
             noVideo: true,
           });
         }
@@ -166,19 +197,36 @@ class SyncEngine {
     });
 
     this.socket.on('resync_apply_state', (data) => {
+      const reqId = data?.requestId;
+      const sentAt = (reqId && this._pendingResyncMap.get(reqId)) || this._resyncRequestedAt || 0;
+      if (reqId) this._pendingResyncMap.delete(reqId);
+      this._resyncRequestedAt = 0;
+
+      if (data?.solo) {
+        this.callbacks.onResyncApplied({ solo: true });
+        this.callbacks.onResyncNotice('Waiting for your partner to join the room before resyncing.');
+        return;
+      }
+
       if (data?.noVideo) {
-        this._resyncRequestedAt = 0;
+        this.callbacks.onResyncApplied({ noVideo: true });
         this.callbacks.onResyncNotice('Partner has not loaded a video file yet.');
         return;
       }
-      const rttHalfSec = (this._resyncRequestedAt && data.playing)
-        ? Math.min(0.75, Math.max(0, (performance.now() - this._resyncRequestedAt) / 2000))
-        : 0;
-      this._resyncRequestedAt = 0;
+
+      const rttHalfSec = (sentAt && data.playing)
+        ? Math.min(0.75, Math.max(0, (performance.now() - sentAt) / 2000))
+        : (data.playing ? (this._halfRttSec || 0) : 0);
+      const targetTime = Math.max(0, (Number(data.time) || 0) + rttHalfSec);
+      const actionId = `resync_${reqId || Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+      this.callbacks.onResyncApplied({ time: targetTime, playing: Boolean(data.playing), fromName: data.fromName });
       this.callbacks.onVideoAction({
         type: data.playing ? 'play' : 'pause',
-        time: Math.max(0, (Number(data.time) || 0) + rttHalfSec),
+        time: targetTime,
         isResync: true,
+        actionId,
+        senderName: data.fromName || 'Partner',
       });
     });
 
@@ -321,6 +369,11 @@ class SyncEngine {
     });
   }
 
+  measureRtt() {
+    if (!this.socket || !this.socket.connected) return;
+    this.socket.emit('sync_ping', { clientSentAt: performance.now() });
+  }
+
   startHeartbeat(getTimeAndPlayState) {
     this.stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
@@ -331,9 +384,10 @@ class SyncEngine {
           roomId: this.roomId,
           time: state.time,
           playing: state.playing,
+          hasVideo: state.hasVideo !== false,
         });
       }
-    }, 3000);
+    }, 2000);
   }
 
   stopHeartbeat() {
@@ -371,9 +425,17 @@ class SyncEngine {
   }
 
   requestResync() {
-    if (!this.socket || !this.roomId) return;
-    this._resyncRequestedAt = performance.now();
-    this.socket.emit('resync_request', { roomId: this.roomId });
+    if (!this.socket || !this.roomId) return null;
+    const requestId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const now = performance.now();
+    this._resyncRequestedAt = now;
+    this._pendingResyncMap.set(requestId, now);
+    // Prune stale entries older than 10s
+    for (const [id, ts] of this._pendingResyncMap.entries()) {
+      if (now - ts > 10000) this._pendingResyncMap.delete(id);
+    }
+    this.socket.emit('resync_request', { roomId: this.roomId, requestId });
+    return requestId;
   }
 
   setControlMode(mode) {
@@ -522,14 +584,19 @@ class SyncEngine {
     }
   }
 
-  async initVoiceChat(existingUsers = []) {
+  async initVoiceChat(existingUsers = [], { eagerMic = false } = {}) {
     if (!this.socket) return;
     this.isVoiceChatStarted = true;
 
-    // Try to acquire mic early (starts muted). If denied or insecure context, user can still hear others
-    await this.acquireLocalMedia();
+    // Avoid grabbing the microphone on room join in Push-To-Talk mode:
+    // eager getUserMedia switches Bluetooth headsets from A2DP stereo to HFP mono
+    // or triggers OS communication ducking, silently cutting film audio!
+    if (eagerMic) {
+      await this.acquireLocalMedia();
+    }
 
-    // Connect to all existing users in the room
+    // Connect to all existing users in the room using sendrecv audio transceivers
+    // so remote voices are heard immediately even before local mic is pressed.
     for (const user of existingUsers) {
       if (user.id !== this.socket.id) {
         this._ensurePeerConnection(user.id);
