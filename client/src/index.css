@@ -1615,6 +1615,48 @@ body:has(.video-container:fullscreen) {
   transform: translateY(-1px);
 }
 
+.no-visual-recovery-pill {
+  position: absolute;
+  bottom: 84px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: calc(100% - 32px);
+  padding: 8px 14px;
+  border-radius: var(--radius-full);
+  background: rgba(20, 19, 17, 0.92);
+  color: #FFFDF8;
+  font-size: 0.78rem;
+  font-weight: 700;
+  border: 2px solid var(--accent-mustard);
+  box-shadow: var(--shadow-comic-sm);
+}
+
+.no-visual-pill-btn {
+  background: var(--accent-mustard);
+  color: #1A1A1A;
+  border: 1.5px solid #1A1A1A;
+  border-radius: var(--radius-full);
+  padding: 4px 12px;
+  font-size: 0.75rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.no-visual-pill-close {
+  background: transparent;
+  border: none;
+  color: #E2CFB4;
+  font-size: 0.85rem;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
 .ctrl-resync-pill {
   display: inline-flex;
   align-items: center;

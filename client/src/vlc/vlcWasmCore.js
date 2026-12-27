@@ -523,7 +523,15 @@ class VlcWasmCore {
         }
         const constraintStr = constraintBytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('.');
 
-        const orderedTags = ['hvc1', 'hev1'];
+        // Match the ACTUAL sample entry box tag inside the remuxed fMP4 bytes first
+        // so addSourceBuffer(mime) always agrees with the container box!
+        const hasHvc1 = latin.includes('hvc1');
+        const hasHev1 = latin.includes('hev1');
+        const orderedTags = hasHvc1 && !hasHev1
+          ? ['hvc1']
+          : hasHev1 && !hasHvc1
+            ? ['hev1']
+            : ['hvc1', 'hev1'];
         for (const tag of orderedTags) {
           candidates.push(`video/mp4; codecs="${tag}.${space}${profileIdc}.${compatHex}.${tier}${levelIdc}.${constraintStr}"`);
           candidates.push(`video/mp4; codecs="${tag}.${space}${profileIdc}.${compatHex}.${tier}${levelIdc}.B0"`);
@@ -551,20 +559,22 @@ class VlcWasmCore {
       console.debug('[VLC MSE] Codec inspect fallback:', e);
     }
 
-    const lower = String(fallbackCodecId).toLowerCase();
-    if (lower.includes('hevc') || lower.includes('h265')) {
-      candidates.push(
-        'video/mp4; codecs="hvc1.1.6.L120.B0"',
-        'video/mp4; codecs="hev1.1.6.L120.B0"',
-        'video/mp4; codecs="hvc1.2.4.L120.B0"',
-        'video/mp4; codecs="hev1.2.4.L120.B0"'
-      );
-    } else if (lower.includes('vp9')) {
-      candidates.push('video/mp4; codecs="vp09.00.41.08"');
-    } else if (lower.includes('av1')) {
-      candidates.push('video/mp4; codecs="av01.0.08M.08"');
-    } else if (candidates.length === 0) {
-      candidates.push('video/mp4; codecs="avc1.640028"');
+    if (candidates.length === 0) {
+      const lower = String(fallbackCodecId).toLowerCase();
+      if (lower.includes('hevc') || lower.includes('h265')) {
+        candidates.push(
+          'video/mp4; codecs="hvc1.1.6.L120.B0"',
+          'video/mp4; codecs="hev1.1.6.L120.B0"',
+          'video/mp4; codecs="hvc1.2.4.L120.B0"',
+          'video/mp4; codecs="hev1.2.4.L120.B0"'
+        );
+      } else if (lower.includes('vp9')) {
+        candidates.push('video/mp4; codecs="vp09.00.41.08"');
+      } else if (lower.includes('av1')) {
+        candidates.push('video/mp4; codecs="av01.0.08M.08"');
+      } else {
+        candidates.push('video/mp4; codecs="avc1.640028"');
+      }
     }
 
     return [...new Set(candidates)];
