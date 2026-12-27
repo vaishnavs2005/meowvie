@@ -34,6 +34,7 @@ import { parseVlcSubtitles } from '../vlc/vlcSubtitleParser';
 import { vlcWasmCore } from '../vlc/vlcWasmCore';
 import { VlcAudioEngine, unlockFilmAudioContext } from '../vlc/vlcAudioEngine';
 import { VlcMseVideoEngine } from '../vlc/vlcMseVideoEngine';
+import { videoStreamBridge } from '../services/videoStreamBridge';
 
 const SUBTITLE_FILE_REGEX = /\.(srt|vtt|ass|ssa|sub|sbv)$/i;
 const MAX_AUTO_REMUX_BYTES = 750 * 1024 * 1024; // 750 MB safety bound for full-file WASM remux
@@ -70,6 +71,7 @@ export default function VideoPlayer({
   onManualResync,
   isResyncing = false,
   partnerPresent = false,
+  roomId = null,
   toasts = [],
   onDismissToast,
   onFullscreenChange,
@@ -98,6 +100,11 @@ export default function VideoPlayer({
   const mediaInfoPromiseRef = useRef(null);
   const activeFileRef = useRef(null);
   const [isMseMode, setIsMseMode] = useState(false);
+  const [isPartnerVideoStream, setIsPartnerVideoStream] = useState(false);
+  const [isRequestingPartnerStream, setIsRequestingPartnerStream] = useState(false);
+  const [unsupportedVideoCodec, setUnsupportedVideoCodec] = useState(false);
+  const videoCheckTimerRef = useRef(null);
+  const partnerVideoStreamRef = useRef(null);
 
   const [currentFileObj, setCurrentFileObj] = useState(null);
   const [videoSrc, setVideoSrc] = useState(null);
@@ -258,15 +265,92 @@ export default function VideoPlayer({
     };
     engine.setLiveVideoTimeProvider(() => videoRef.current?.currentTime ?? 0);
     return () => {
+      if (videoCheckTimerRef.current) clearTimeout(videoCheckTimerRef.current);
       engine.onFatalError = null;
       engine.setLiveVideoTimeProvider(null);
       engine.destroy();
       mseEngine.destroy();
+      videoStreamBridge.stopReceiving(true);
+      videoStreamBridge.stopSending(true);
       if (activeObjectUrlRef.current) {
         URL.revokeObjectURL(activeObjectUrlRef.current);
       }
     };
   }, [setAudioModeSync]);
+
+  // Attach isolated Partner Video Stream Bridge when inside a room
+  useEffect(() => {
+    if (!roomId) return;
+    let active = true;
+    import('../services/syncEngine').then(({ syncEngine }) => {
+      if (!active || !syncEngine.socket) return;
+      videoStreamBridge.attach(syncEngine.socket, roomId, syncEngine.iceServers, {
+        getLocalVideoStream: () => {
+          const video = videoRef.current;
+          if (!video || !video.src || video.readyState < 2 || video.videoWidth === 0) {
+            return { reason: 'Partner does not have a playable video loaded right now.' };
+          }
+          const captureFn = video.captureStream || video.mozCaptureStream;
+          if (typeof captureFn !== 'function') {
+            return { reason: 'Partner browser does not support video capture streaming.' };
+          }
+          const captured = captureFn.call(video);
+          const videoTracks = captured.getVideoTracks();
+          if (videoTracks.length === 0) {
+            return { reason: 'Partner video has no active visual track to stream.' };
+          }
+          const outStream = new MediaStream(videoTracks);
+          if (audioEngineModeRef.current === 'vlc-wasm') {
+            const audioStream = vlcAudioEngineRef.current.getCaptureAudioStream();
+            audioStream?.getAudioTracks().forEach((t) => outStream.addTrack(t));
+          } else {
+            captured.getAudioTracks().forEach((t) => outStream.addTrack(t));
+          }
+          return { stream: outStream };
+        },
+        onRemoteStream: (stream) => {
+          const video = videoRef.current;
+          if (!video) return;
+          partnerVideoStreamRef.current = stream;
+          vlcMseEngineRef.current.destroy();
+          setIsMseMode(false);
+          vlcAudioEngineRef.current.configure({ enabled: false });
+          setAudioModeSync('native');
+          setRemuxState({ active: false, progress: 0, message: '' });
+          setVideoError(null);
+          setUnsupportedVideoCodec(false);
+          setIsRequestingPartnerStream(false);
+          setIsPartnerVideoStream(true);
+          setVideoSrc('partner-stream://live');
+          setVideoName((prev) => prev || 'Partner Live Stream');
+          // Wait one tick in case <video> just mounted
+          setTimeout(() => {
+            const v = videoRef.current;
+            if (!v || !partnerVideoStreamRef.current) return;
+            v.srcObject = partnerVideoStreamRef.current;
+            v.muted = isMutedRef.current;
+            v.play().then(() => setIsPlaying(true)).catch(() => {});
+          }, 0);
+          if (onShowToast) onShowToast('📺 Connected to partner’s live video stream!');
+        },
+        onStreamUnavailable: (reason) => {
+          setIsRequestingPartnerStream(false);
+          if (onShowToast) onShowToast(`⚠️ ${reason}`);
+        },
+        onStreamStopped: () => {
+          partnerVideoStreamRef.current = null;
+          setIsPartnerVideoStream(false);
+          setIsRequestingPartnerStream(false);
+          if (videoRef.current) {
+            videoRef.current.srcObject = null;
+          }
+        },
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [roomId, videoRef, setAudioModeSync, onShowToast]);
 
   // Keep VLC Audio Engine volume synchronized
   useEffect(() => {
@@ -721,11 +805,13 @@ export default function VideoPlayer({
         onError: (err) => {
           console.warn('[VLC MSE] Streaming setup fallback:', err);
           setIsMseMode(false);
-          resolve(false);
+          vlcAudioEngineRef.current.configure({ enabled: false });
+          setAudioModeSync('native');
+          resolve(err?.code === 'UNSUPPORTED_VIDEO_CODEC' ? 'UNSUPPORTED_VIDEO_CODEC' : false);
         },
       });
     });
-  }, [videoRef, selectedAudioTrackIndex, onShowToast]);
+  }, [videoRef, selectedAudioTrackIndex, onShowToast, setAudioModeSync]);
 
   // Run VLC Full-File Remux fallback if MSE is unavailable or container is non-MKV (.avi/.ts/.flv)
   const runVlcRemux = useCallback(async (file, knownInfo = null, forceTranscode = false) => {
@@ -738,19 +824,49 @@ export default function VideoPlayer({
 
     // Try zero-copy segmented MSE streaming FIRST for MKV files of ANY size!
     if (!forceTranscode && info?.isMkv && VlcMseVideoEngine.isSupported()) {
-      const mseOk = await startVlcMseStreaming(file, info);
-      if (mseOk) return;
+      const mseResult = await startVlcMseStreaming(file, info);
+      if (mseResult === true) return;
+      if (mseResult === 'UNSUPPORTED_VIDEO_CODEC') {
+        const codecLabel = info?.videoTrack?.codecName || 'this video codec';
+        setUnsupportedVideoCodec(true);
+        vlcAudioEngineRef.current.configure({ enabled: false });
+        setAudioModeSync('native');
+        setRemuxState({ active: false, progress: 0, message: '' });
+        setVideoError(
+          `Your browser cannot decode ${codecLabel} video locally (common on Microsoft Edge without the HEVC extension). You can stream the movie live from your partner right now, or open this same file in Google Chrome.`
+        );
+        return;
+      }
+    }
+
+    const canCopyVideo = !forceTranscode && (
+      info?.videoTrack?.browserNative === true ||
+      info?.videoTrack?.browserNative === 'maybe'
+    );
+
+    // Avoid trapping users in hours-long single-threaded WASM libx264 transcoding for unsupported codecs!
+    if (!canCopyVideo && !forceTranscode) {
+      const codecLabel = info?.videoTrack?.codecName || 'this video codec';
+      setUnsupportedVideoCodec(true);
+      vlcAudioEngineRef.current.configure({ enabled: false });
+      setAudioModeSync('native');
+      setRemuxState({ active: false, progress: 0, message: '' });
+      setVideoError(
+        `Your browser cannot decode ${codecLabel} video locally without converting the entire movie. Click "Stream Video from Partner" for instant smooth visuals + audio, or open this file in Google Chrome.`
+      );
+      return;
     }
 
     if (file.size > MAX_AUTO_REMUX_BYTES && !forceTranscode) {
       setVideoError(
-        `Browser rejected this format directly (${file.name}). Full-file WASM transcode is skipped automatically over 750MB to protect memory, or click "Try VLC Remux Anyway" below.`
+        `Browser rejected this format directly (${file.name}). Full-file WASM remux is skipped automatically over 750MB to protect memory. You can stream live from your partner or open in Google Chrome.`
       );
       return;
     }
 
     try {
       setVideoError(null);
+      setUnsupportedVideoCodec(false);
       setIsMseMode(false);
       vlcMseEngineRef.current.destroy();
       setRemuxState({ active: true, progress: 5, message: 'Probing streams with VLC WASM...' });
@@ -760,24 +876,38 @@ export default function VideoPlayer({
         setMediaInfo(info);
       }
 
-      const canCopyVideo = !forceTranscode && (
+      const allowCopy = !forceTranscode && (
         info?.videoTrack?.browserNative === true ||
         info?.videoTrack?.browserNative === 'maybe'
       );
 
+      if (!allowCopy && !forceTranscode) {
+        const codecLabel = info?.videoTrack?.codecName || 'this video codec';
+        setUnsupportedVideoCodec(true);
+        setRemuxState({ active: false, progress: 0, message: '' });
+        setVideoError(
+          `Your browser cannot decode ${codecLabel} video locally. Click "Stream Video from Partner" for instant smooth visuals + audio, or open this file in Google Chrome.`
+        );
+        return;
+      }
+
       setRemuxState({
         active: true,
         progress: 12,
-        message: canCopyVideo
-          ? 'VLC Core remuxing video container + transcoding audio...'
+        message: allowCopy
+          ? 'VLC Core remuxing video container + audio...'
           : 'VLC Core converting video & audio stream for browser playback...',
       });
 
       const remuxedUrl = await vlcWasmCore.remuxToPlayableMp4(
         file,
         selectedAudioTrackIndex || 0,
-        canCopyVideo,
-        (pct) => setRemuxState((prev) => ({ ...prev, progress: pct }))
+        allowCopy,
+        (pct) => setRemuxState((prev) => ({
+          ...prev,
+          // Keep progress strictly monotonic so it never drops backward (e.g. 12% -> 0%)
+          progress: Math.max(prev.progress, Math.min(99, pct)),
+        }))
       );
 
       if (activeObjectUrlRef.current) {
@@ -795,10 +925,10 @@ export default function VideoPlayer({
       console.error('[VLC Remux] Failed:', err);
       setRemuxState({ active: false, progress: 0, message: '' });
       setVideoError(
-        'VLC WASM could not convert this video stream in browser memory. Try an H.264/HEVC MP4, MKV, or WebM file.'
+        'VLC WASM could not convert this video stream in browser memory. Click "Stream Video from Partner" or open this file in Google Chrome.'
       );
     }
-  }, [remuxState.active, selectedAudioTrackIndex, onShowToast, startVlcMseStreaming]);
+  }, [remuxState.active, selectedAudioTrackIndex, onShowToast, startVlcMseStreaming, setAudioModeSync, videoRef]);
 
   // Handle Loading Local Video File (MKV, MP4, WebM, AVI, MOV, TS, FLV, etc.)
   const handleFileSelect = useCallback(async (file) => {
@@ -811,6 +941,14 @@ export default function VideoPlayer({
     }
 
     vlcMseEngineRef.current.destroy();
+    videoStreamBridge.stopReceiving(true);
+    setIsPartnerVideoStream(false);
+    setIsRequestingPartnerStream(false);
+    setUnsupportedVideoCodec(false);
+    partnerVideoStreamRef.current = null;
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
     setIsMseMode(false);
     activeFileRef.current = file;
 
@@ -994,6 +1132,36 @@ export default function VideoPlayer({
   void handleGenerateSampleVideo;
   void isGeneratingDemo;
 
+  // Detect silent audio-only / black-screen playback (videoWidth === 0 && videoHeight === 0),
+  // common on Windows Edge when an HEVC/H.265 MKV lacks the OS HEVC extension.
+  const scheduleVideoTrackCheck = useCallback(() => {
+    if (videoCheckTimerRef.current) clearTimeout(videoCheckTimerRef.current);
+    videoCheckTimerRef.current = setTimeout(async () => {
+      const video = videoRef.current;
+      if (!video || isPartnerVideoStream || video.error || video.readyState < 1) return;
+      if (video.videoWidth > 0 && video.videoHeight > 0) return;
+      const file = activeFileRef.current;
+      if (!file) return;
+      let info = mediaInfoRef.current;
+      if (!info && mediaInfoPromiseRef.current) {
+        try { info = await mediaInfoPromiseRef.current; } catch (_) {}
+      }
+      if (!info?.videoTrack) return;
+      console.warn(`[VLC Core] Sound-only/black-screen detected (videoWidth=0) for ${info.videoTrack.codecName}`);
+      video.pause();
+      vlcAudioEngineRef.current.pause();
+      if (!hasAttemptedRemuxRef.current) {
+        hasAttemptedRemuxRef.current = true;
+        runVlcRemux(file, info);
+      } else {
+        setUnsupportedVideoCodec(true);
+        setVideoError(
+          `Your browser loaded audio for ${file.name} but cannot decode its ${info.videoTrack.codecName} video track (no visuals). Click "Stream Video from Partner" to watch right now, or open this file in Google Chrome.`
+        );
+      }
+    }, 650);
+  }, [videoRef, isPartnerVideoStream, runVlcRemux]);
+
   // Video Metadata Loaded
   const handleLoadedMetadata = () => {
     const video = videoRef.current;
@@ -1004,6 +1172,10 @@ export default function VideoPlayer({
     }
     setDuration(dur);
     setVideoError(null);
+
+    if (!isPartnerVideoStream) {
+      scheduleVideoTrackCheck();
+    }
 
     vlcAudioEngineRef.current.setDuration(dur);
     if (audioEngineModeRef.current === 'vlc-wasm' && currentFileObj) {
@@ -1746,12 +1918,13 @@ export default function VideoPlayer({
         {videoSrc && (
           <video
             ref={videoRef}
-            src={videoSrc}
+            src={isPartnerVideoStream ? undefined : videoSrc}
             playsInline
             muted={audioEngineMode === 'vlc-wasm' ? true : isMuted}
             className="video-element"
             onTimeUpdate={handleNativeTimeUpdate}
             onLoadedMetadata={handleLoadedMetadata}
+            onCanPlay={() => { if (!isPartnerVideoStream) scheduleVideoTrackCheck(); }}
             onPlay={() => {
               setIsPlaying(true);
               if (isMseMode && videoRef.current) {
@@ -1865,17 +2038,34 @@ export default function VideoPlayer({
             )}
 
             <div className="video-error-actions" style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', justifyContent: 'center' }}>
-              {currentFileObj && (
+              {partnerPresent && (
                 <button
+                  type="button"
                   className="btn-file-select"
-                  onClick={() => runVlcRemux(currentFileObj, mediaInfo, true)}
+                  disabled={isRequestingPartnerStream}
+                  onClick={() => {
+                    setIsRequestingPartnerStream(true);
+                    videoStreamBridge.requestPartnerStream();
+                    if (onShowToast) onShowToast('📡 Requesting live video stream from partner...');
+                  }}
                 >
-                  <Sparkles size={18} /> Try VLC Remux / Transcode
+                  {isRequestingPartnerStream ? <Loader2 size={18} className="spin" /> : <Film size={18} />}
+                  {isRequestingPartnerStream ? 'Connecting to Partner...' : 'Stream Video from Partner'}
                 </button>
               )}
               <button className="btn-file-select" onClick={triggerOpenVideoPicker}>
                 <Upload size={18} /> Choose Another Video File
               </button>
+              {currentFileObj && (!unsupportedVideoCodec || currentFileObj.size <= 250 * 1024 * 1024) && (
+                <button
+                  type="button"
+                  className="btn-file-select"
+                  style={{ background: 'transparent', color: 'var(--text-dark)' }}
+                  onClick={() => runVlcRemux(currentFileObj, mediaInfo, true)}
+                >
+                  <Sparkles size={18} /> Try Local Convert
+                </button>
+              )}
             </div>
           </div>
         )}

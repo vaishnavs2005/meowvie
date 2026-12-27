@@ -720,10 +720,29 @@ export class VlcAudioEngine {
     this._lastWatchdogWallMs = 0;
   }
 
+  /**
+   * Tap decoded WebAudio output into a MediaStream so Partner Video Stream Bridge
+   * can relay both visuals and WASM-decoded audio when a partner's browser cannot decode a codec locally.
+   */
+  getCaptureAudioStream() {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.compressorNode || typeof ctx.createMediaStreamDestination !== 'function') {
+      return null;
+    }
+    if (!this._captureDest || this._captureDestCtx !== ctx) {
+      this._captureDest = ctx.createMediaStreamDestination();
+      this._captureDestCtx = ctx;
+      this.compressorNode.connect(this._captureDest);
+    }
+    return this._captureDest.stream;
+  }
+
   destroy() {
     this.pause();
     this.chunkCache.clear();
     this.inFlightDecodes.clear();
+    this._captureDest = null;
+    this._captureDestCtx = null;
     if (typeof navigator !== 'undefined' && navigator.mediaDevices?.removeEventListener && this._boundDeviceChange) {
       navigator.mediaDevices.removeEventListener('devicechange', this._boundDeviceChange);
     }

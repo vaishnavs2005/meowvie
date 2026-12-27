@@ -88,21 +88,16 @@ export class VlcMseVideoEngine {
       const seg0Result = await this.getOrRemuxSegment(0, gen);
       if (this.destroyed || gen !== this.generation || !seg0Result) return;
 
-      let chosenMime = seg0Result.mimeCodec;
-      if (!window.MediaSource.isTypeSupported(chosenMime)) {
-        // Fallback if browser rejected copy codec (e.g. HEVC without GPU decode) -> transcode slice to H.264
-        if (this.copyVideo && file.size < 250 * 1024 * 1024) {
-          this.copyVideo = false;
-          this.segmentCache.clear();
-          const transSeg0 = await this.getOrRemuxSegment(0, gen);
-          if (transSeg0 && window.MediaSource.isTypeSupported(transSeg0.mimeCodec)) {
-            chosenMime = transSeg0.mimeCodec;
-          }
-        }
-      }
+      const candidates = Array.isArray(seg0Result.mimeCandidates) && seg0Result.mimeCandidates.length > 0
+        ? seg0Result.mimeCandidates
+        : [seg0Result.mimeCodec];
+      let chosenMime = candidates.find((m) => window.MediaSource.isTypeSupported(m)) || null;
 
-      if (!window.MediaSource.isTypeSupported(chosenMime)) {
-        throw new Error(`Browser MediaSource does not support video codec: ${chosenMime} (${vCodec})`);
+      if (!chosenMime) {
+        const err = new Error(`Browser MediaSource does not support video codec: ${candidates[0]} (${vCodec})`);
+        err.code = 'UNSUPPORTED_VIDEO_CODEC';
+        err.mimeCodec = candidates[0];
+        throw err;
       }
 
       this.mimeCodec = chosenMime;

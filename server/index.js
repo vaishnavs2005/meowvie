@@ -515,6 +515,60 @@ io.on('connection', (socket) => {
     });
   });
 
+  // Isolated Partner Video Stream Signaling (used strictly when a viewer's browser lacks a local video codec like HEVC)
+  socket.on('video_stream_request', ({ roomId }) => {
+    const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();
+    if (!cleanRoomId || !rooms.has(cleanRoomId)) return;
+    const room = rooms.get(cleanRoomId);
+    const user = room.users.get(socket.id);
+    socket.to(cleanRoomId).emit('video_stream_requested', {
+      requesterId: socket.id,
+      requesterName: user ? user.username : 'Partner',
+    });
+  });
+
+  socket.on('video_stream_unavailable', ({ targetId, reason }) => {
+    if (!targetId) return;
+    io.to(targetId).emit('video_stream_unavailable', {
+      senderId: socket.id,
+      reason: reason || 'Partner does not have a playable video loaded right now.',
+    });
+  });
+
+  socket.on('video_stream_offer', ({ targetId, offer }) => {
+    if (!targetId || !offer) return;
+    io.to(targetId).emit('video_stream_offer', {
+      senderId: socket.id,
+      offer,
+    });
+  });
+
+  socket.on('video_stream_answer', ({ targetId, answer }) => {
+    if (!targetId || !answer) return;
+    io.to(targetId).emit('video_stream_answer', {
+      senderId: socket.id,
+      answer,
+    });
+  });
+
+  socket.on('video_stream_ice', ({ targetId, candidate }) => {
+    if (!targetId || !candidate) return;
+    io.to(targetId).emit('video_stream_ice', {
+      senderId: socket.id,
+      candidate,
+    });
+  });
+
+  socket.on('video_stream_stop', ({ roomId, targetId }) => {
+    if (targetId) {
+      io.to(targetId).emit('video_stream_stopped', { senderId: socket.id });
+      return;
+    }
+    const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();
+    if (!cleanRoomId) return;
+    socket.to(cleanRoomId).emit('video_stream_stopped', { senderId: socket.id });
+  });
+
   // Emoji Reactions
   socket.on('reaction', ({ roomId, emoji }) => {
     const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();

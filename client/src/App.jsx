@@ -840,6 +840,7 @@ export default function App() {
                 onManualResync={handleManualResync}
                 isResyncing={isResyncing}
                 partnerPresent={partnerPresent}
+                roomId={roomId}
                 toasts={toasts}
                 onDismissToast={dismissToast}
                 onFullscreenChange={setIsFullscreen}

@@ -467,7 +467,11 @@ class VlcWasmCore {
         } catch (_) {}
 
         if (onProgress) onProgress(100);
-        const blob = new Blob([bytes.buffer], { type: 'video/mp4' });
+        const safeBytes =
+          bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+            ? bytes
+            : bytes.slice();
+        const blob = new Blob([safeBytes], { type: 'video/mp4' });
         return URL.createObjectURL(blob);
       } finally {
         this.progressListeners.delete(progressHandler);
@@ -476,11 +480,13 @@ class VlcWasmCore {
   }
 
   /**
-   * Inspect an fMP4 moov box to derive exact MediaSource codec string (avc1/hvc1/vp09/av01).
+   * Build ordered list of RFC 6381 MediaSource MIME candidates from an fMP4 moov box.
+   * For HEVC, checks both hvc1 and hev1 (Windows Edge/Safari/Chrome hardware decoders often accept hvc1 while rejecting hev1).
    */
-  detectFmp4VideoMime(bytes, fallbackCodecId = '') {
+  detectFmp4VideoMimeCandidates(bytes, fallbackCodecId = '') {
+    const candidates = [];
     try {
-      const scanLen = Math.min(bytes.byteLength, 8192);
+      const scanLen = Math.min(bytes.byteLength, 16384);
       const latin = new TextDecoder('latin1').decode(bytes.subarray(0, scanLen));
 
       // H.264 / AVC: avcC box -> avc1.PPCCLL
@@ -489,25 +495,39 @@ class VlcWasmCore {
         const profile = bytes[avcIdx + 5].toString(16).padStart(2, '0');
         const compat = bytes[avcIdx + 6].toString(16).padStart(2, '0');
         const level = bytes[avcIdx + 7].toString(16).padStart(2, '0');
-        return `video/mp4; codecs="avc1.${profile}${compat}${level}"`;
+        candidates.push(`video/mp4; codecs="avc1.${profile}${compat}${level}"`);
       }
 
-      // HEVC / H.265: hvcC box
+      // HEVC / H.265: hvcC box (ISO/IEC 14496-15)
       const hvcIdx = latin.indexOf('hvcC');
       if (hvcIdx >= 0 && hvcIdx + 17 < bytes.byteLength) {
-        const tag = latin.includes('hvc1') ? 'hvc1' : 'hev1';
         const b1 = bytes[hvcIdx + 5];
         const space = ['', 'A', 'B', 'C'][(b1 >> 6) & 0x03] || '';
         const profileIdc = b1 & 0x1f;
         const tier = (b1 & 0x20) ? 'H' : 'L';
         const levelIdc = bytes[hvcIdx + 16];
         const compatBytes = ((bytes[hvcIdx + 6] << 24) | (bytes[hvcIdx + 7] << 16) | (bytes[hvcIdx + 8] << 8) | bytes[hvcIdx + 9]) >>> 0;
-        // Reverse bits for RFC 6381 hex
         let compatRev = 0;
         for (let i = 0; i < 32; i++) {
           if (compatBytes & (1 << i)) compatRev |= (1 << (31 - i));
         }
-        return `video/mp4; codecs="${tag}.${space}${profileIdc}.${(compatRev >>> 0).toString(16)}.${tier}${levelIdc}.B0"`;
+        const compatHex = (compatRev >>> 0).toString(16);
+
+        // Read actual 6-byte general_constraint_indicator_flags (drop trailing zeros per RFC 6381)
+        const constraintBytes = [];
+        for (let i = 10; i <= 15; i++) {
+          constraintBytes.push(bytes[hvcIdx + i]);
+        }
+        while (constraintBytes.length > 1 && constraintBytes[constraintBytes.length - 1] === 0) {
+          constraintBytes.pop();
+        }
+        const constraintStr = constraintBytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('.');
+
+        const orderedTags = ['hvc1', 'hev1'];
+        for (const tag of orderedTags) {
+          candidates.push(`video/mp4; codecs="${tag}.${space}${profileIdc}.${compatHex}.${tier}${levelIdc}.${constraintStr}"`);
+          candidates.push(`video/mp4; codecs="${tag}.${space}${profileIdc}.${compatHex}.${tier}${levelIdc}.B0"`);
+        }
       }
 
       // VP9: vpcC box
@@ -516,7 +536,7 @@ class VlcWasmCore {
         const profile = String(bytes[vpcIdx + 8]).padStart(2, '0');
         const level = String(bytes[vpcIdx + 9]).padStart(2, '0');
         const bitDepth = String((bytes[vpcIdx + 10] >> 4) & 0x0f).padStart(2, '0');
-        return `video/mp4; codecs="vp09.${profile}.${level}.${bitDepth}"`;
+        candidates.push(`video/mp4; codecs="vp09.${profile}.${level}.${bitDepth}"`);
       }
 
       // AV1: av1C box
@@ -525,17 +545,33 @@ class VlcWasmCore {
         const profile = (bytes[av1Idx + 5] >> 5) & 0x07;
         const level = bytes[av1Idx + 5] & 0x1f;
         const tier = (bytes[av1Idx + 6] & 0x80) ? 'H' : 'M';
-        return `video/mp4; codecs="av01.${profile}.${String(level).padStart(2, '0')}${tier}.08"`;
+        candidates.push(`video/mp4; codecs="av01.${profile}.${String(level).padStart(2, '0')}${tier}.08"`);
       }
     } catch (e) {
       console.debug('[VLC MSE] Codec inspect fallback:', e);
     }
 
     const lower = String(fallbackCodecId).toLowerCase();
-    if (lower.includes('hevc')) return 'video/mp4; codecs="hev1.1.6.L120.B0"';
-    if (lower.includes('vp9')) return 'video/mp4; codecs="vp09.00.41.08"';
-    if (lower.includes('av1')) return 'video/mp4; codecs="av01.0.08M.08"';
-    return 'video/mp4; codecs="avc1.640028"';
+    if (lower.includes('hevc') || lower.includes('h265')) {
+      candidates.push(
+        'video/mp4; codecs="hvc1.1.6.L120.B0"',
+        'video/mp4; codecs="hev1.1.6.L120.B0"',
+        'video/mp4; codecs="hvc1.2.4.L120.B0"',
+        'video/mp4; codecs="hev1.2.4.L120.B0"'
+      );
+    } else if (lower.includes('vp9')) {
+      candidates.push('video/mp4; codecs="vp09.00.41.08"');
+    } else if (lower.includes('av1')) {
+      candidates.push('video/mp4; codecs="av01.0.08M.08"');
+    } else if (candidates.length === 0) {
+      candidates.push('video/mp4; codecs="avc1.640028"');
+    }
+
+    return [...new Set(candidates)];
+  }
+
+  detectFmp4VideoMime(bytes, fallbackCodecId = '') {
+    return this.detectFmp4VideoMimeCandidates(bytes, fallbackCodecId)[0];
   }
 
   /**
@@ -557,11 +593,12 @@ class VlcWasmCore {
 
       await ffmpeg.writeFile(sliceMkvPath, combined);
 
+      const isHevc = /hevc|h265/i.test(String(fallbackCodecId));
       const videoArgs = copyVideo
-        ? ['-c:v', 'copy']
+        ? ['-c:v', 'copy', ...(isHevc ? ['-tag:v', 'hvc1'] : [])]
         : ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-pix_fmt', 'yuv420p'];
 
-      const ret = await ffmpeg.exec([
+      let ret = await ffmpeg.exec([
         '-i', sliceMkvPath,
         '-map', '0:v:0',
         ...videoArgs,
@@ -570,6 +607,20 @@ class VlcWasmCore {
         '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
         sliceMp4Path,
       ]);
+
+      // If -tag:v hvc1 copy failed on a rare bitstream, retry plain copy without tag override
+      if (ret !== 0 && copyVideo && isHevc) {
+        try { await ffmpeg.deleteFile(sliceMp4Path); } catch (_) {}
+        ret = await ffmpeg.exec([
+          '-i', sliceMkvPath,
+          '-map', '0:v:0',
+          '-c:v', 'copy',
+          '-an', '-sn', '-dn',
+          '-f', 'mp4',
+          '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+          sliceMp4Path,
+        ]);
+      }
 
       try { await ffmpeg.deleteFile(sliceMkvPath); } catch (_) {}
 
@@ -580,8 +631,8 @@ class VlcWasmCore {
       const bytes = await ffmpeg.readFile(sliceMp4Path);
       try { await ffmpeg.deleteFile(sliceMp4Path); } catch (_) {}
 
-      const mimeCodec = this.detectFmp4VideoMime(bytes, fallbackCodecId);
-      return { bytes, mimeCodec };
+      const mimeCandidates = this.detectFmp4VideoMimeCandidates(bytes, fallbackCodecId);
+      return { bytes, mimeCodec: mimeCandidates[0], mimeCandidates };
     });
   }
 }
