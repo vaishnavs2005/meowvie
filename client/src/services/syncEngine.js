@@ -32,6 +32,8 @@ class SyncEngine {
     // WebRTC properties
     this.peers = new Map(); // targetId -> RTCPeerConnection
     this.pendingIceCandidates = new Map(); // targetId -> Array<candidate>
+    this.makingOffer = new Map(); // targetId -> boolean
+    this.ignoreOffer = new Map(); // targetId -> boolean
     this.localAudioStream = null;
     this.isVoiceChatStarted = false;
     this.hasMicPermission = false;
@@ -108,6 +110,8 @@ class SyncEngine {
         }
         this.peers.clear();
         this.pendingIceCandidates.clear();
+        this.makingOffer.clear();
+        this.ignoreOffer.clear();
         this.activeRtcAudioReceivers.clear();
         this.peerNextPlayTime = {};
       }
@@ -246,7 +250,7 @@ class SyncEngine {
       this.callbacks.onActionRejected(data);
     });
 
-    // WebRTC Signaling (with Perfect Negotiation glare protection)
+    // WebRTC Signaling (W3C Perfect Negotiation + guaranteed single sendrecv audio transceiver)
     this.socket.on('webrtc_offer', async ({ senderId, offer }) => {
       console.log(`[SyncEngine] 📩 Received webrtc_offer from ${senderId}`);
       try {
@@ -256,19 +260,23 @@ class SyncEngine {
         }
 
         const polite = Boolean(this.socket && this.socket.id > senderId);
-        const offerCollision = pc.signalingState !== 'stable';
-        if (offerCollision) {
-          if (!polite) {
-            console.log(`[SyncEngine] Ignoring colliding offer from ${senderId} (impolite peer)`);
-            return;
-          }
-          await Promise.all([
-            pc.setLocalDescription({ type: 'rollback' }),
-            pc.setRemoteDescription(new RTCSessionDescription(offer)),
-          ]);
-        } else {
-          await pc.setRemoteDescription(new RTCSessionDescription(offer));
+        const offerCollision =
+          offer.type === 'offer' &&
+          (this.makingOffer.get(senderId) || pc.signalingState !== 'stable');
+        const ignoring = !polite && offerCollision;
+        this.ignoreOffer.set(senderId, ignoring);
+        if (ignoring) {
+          console.log(`[SyncEngine] Ignoring colliding offer from ${senderId} (impolite peer)`);
+          return;
         }
+
+        if (offerCollision) {
+          await pc.setLocalDescription({ type: 'rollback' });
+        }
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+
+        // Reuse the offer-created audio transceiver (never create a duplicate unassociated transceiver!)
+        await this._syncAudioTransceiverOnPeer(pc, { forceSendRecv: true });
 
         await this._flushIceCandidates(senderId, pc);
 
@@ -285,7 +293,7 @@ class SyncEngine {
       console.log(`[SyncEngine] 📩 Received webrtc_answer from ${senderId}`);
       try {
         const pc = this.peers.get(senderId);
-        if (pc) {
+        if (pc && pc.signalingState === 'have-local-offer') {
           await pc.setRemoteDescription(new RTCSessionDescription(answer));
           await this._flushIceCandidates(senderId, pc);
         }
@@ -296,6 +304,7 @@ class SyncEngine {
 
     this.socket.on('webrtc_ice_candidate', async ({ senderId, candidate }) => {
       try {
+        if (this.ignoreOffer.get(senderId)) return;
         const pc = this.peers.get(senderId);
         if (pc && pc.remoteDescription && pc.remoteDescription.type) {
           await pc.addIceCandidate(new RTCIceCandidate(candidate));
@@ -306,7 +315,9 @@ class SyncEngine {
           this.pendingIceCandidates.get(senderId).push(candidate);
         }
       } catch (err) {
-        console.warn(`[SyncEngine] Error adding ICE candidate from ${senderId}:`, err);
+        if (!this.ignoreOffer.get(senderId)) {
+          console.warn(`[SyncEngine] Error adding ICE candidate from ${senderId}:`, err);
+        }
       }
     });
 
@@ -489,8 +500,67 @@ class SyncEngine {
 
   // --- Voice Chat & Audio Streaming Methods ---
 
+  _findAssociatedAudioTransceiver(pc) {
+    const transceivers = pc && typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+    // Prefer an already-negotiated (mid !== null) non-stopped audio transceiver so we never attach to an orphan!
+    const isAudio = (t) =>
+      t.receiver?.track?.kind === 'audio' ||
+      t.sender?.track?.kind === 'audio' ||
+      (!t.sender?.track && !t.receiver?.track);
+    return (
+      transceivers.find((t) => !t.stopped && t.mid !== null && isAudio(t)) ||
+      transceivers.find((t) => !t.stopped && isAudio(t)) ||
+      null
+    );
+  }
+
+  async _syncAudioTransceiverOnPeer(pc, { forceSendRecv = false } = {}) {
+    const audioTrack = this.localAudioStream?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+    const tx = this._findAssociatedAudioTransceiver(pc);
+    if (tx) {
+      if (audioTrack && tx.sender.track !== audioTrack) {
+        await tx.sender.replaceTrack(audioTrack);
+      }
+      if ((forceSendRecv || audioTrack) && tx.direction !== 'sendrecv') {
+        tx.direction = 'sendrecv';
+      }
+      return tx;
+    }
+    if (audioTrack) {
+      pc.addTrack(audioTrack, this.localAudioStream);
+      return this._findAssociatedAudioTransceiver(pc);
+    }
+    return null;
+  }
+
+  async _sendOfferToPeer(targetId, pc, { iceRestart = false } = {}) {
+    if (!this.socket || !pc || pc.signalingState !== 'stable') return;
+    this.makingOffer.set(targetId, true);
+    try {
+      const offer = await pc.createOffer({
+        offerToReceiveAudio: true,
+        ...(iceRestart ? { iceRestart: true } : {}),
+      });
+      if (pc.signalingState !== 'stable') return;
+      await pc.setLocalDescription(offer);
+      if (this.socket && pc.localDescription) {
+        this.socket.emit('webrtc_offer', { targetId, offer: pc.localDescription });
+        console.log(`[SyncEngine] 📤 Sent webrtc_offer to ${targetId}`);
+      }
+    } catch (err) {
+      console.error(`[SyncEngine] Error creating offer for ${targetId}:`, err);
+    } finally {
+      this.makingOffer.set(targetId, false);
+    }
+  }
+
   async acquireLocalMedia() {
-    if (this.localAudioStream) return this.localAudioStream;
+    // Re-acquire cleanly if a previous mic track ended (e.g. headset unplugged/reconnected)
+    if (this.localAudioStream) {
+      const hasLiveTrack = this.localAudioStream.getAudioTracks().some((t) => t.readyState === 'live');
+      if (hasLiveTrack) return this.localAudioStream;
+      this.localAudioStream = null;
+    }
 
     // Check secure context and getUserMedia support
     if (!this.hasMediaDeviceSupport()) {
@@ -523,52 +593,33 @@ class SyncEngine {
       // Only start Socket.IO relay capture if a peer lacks live WebRTC audio
       this._syncRelayCaptureState();
 
-      // Attach track cleanly to existing audio transceivers (reusing empty sendrecv transceivers avoids duplicate audio tracks / echo)
+      // Attach live mic track onto the single negotiated audio transceiver on every peer
       const audioTrack = this.localAudioStream.getAudioTracks()[0];
       if (audioTrack) {
         for (const [targetId, pc] of this.peers.entries()) {
-          const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
-          const audioTransceiver = transceivers.find(
-            t =>
-              t.receiver?.track?.kind === 'audio' ||
-              t.sender?.track?.kind === 'audio' ||
-              (!t.sender?.track && !t.stopped)
-          );
+          const tx = this._findAssociatedAudioTransceiver(pc);
+          let needsRenegotiation = false;
 
-          if (audioTransceiver) {
-            await audioTransceiver.sender.replaceTrack(audioTrack);
-            const needsRenegotiation =
-              audioTransceiver.direction !== 'sendrecv' ||
-              (audioTransceiver.currentDirection &&
-                audioTransceiver.currentDirection !== 'sendrecv' &&
-                audioTransceiver.currentDirection !== 'sendonly');
-            if (audioTransceiver.direction !== 'sendrecv') {
-              audioTransceiver.direction = 'sendrecv';
+          if (tx) {
+            await tx.sender.replaceTrack(audioTrack);
+            if (tx.direction !== 'sendrecv') {
+              tx.direction = 'sendrecv';
+              needsRenegotiation = true;
             }
-            if (needsRenegotiation && pc.signalingState === 'stable') {
-              try {
-                const offer = await pc.createOffer({ offerToReceiveAudio: true });
-                await pc.setLocalDescription(offer);
-                if (this.socket) {
-                  this.socket.emit('webrtc_offer', { targetId, offer: pc.localDescription });
-                }
-              } catch (renegErr) {
-                console.warn('[SyncEngine] Audio renegotiation notice:', renegErr);
-              }
+            // Also renegotiate if currentDirection is null (unassociated) or recvonly/inactive!
+            if (
+              tx.mid === null ||
+              (tx.currentDirection !== 'sendrecv' && tx.currentDirection !== 'sendonly')
+            ) {
+              needsRenegotiation = true;
             }
           } else {
             pc.addTrack(audioTrack, this.localAudioStream);
-            if (pc.signalingState === 'stable') {
-              try {
-                const offer = await pc.createOffer({ offerToReceiveAudio: true });
-                await pc.setLocalDescription(offer);
-                if (this.socket) {
-                  this.socket.emit('webrtc_offer', { targetId, offer: pc.localDescription });
-                }
-              } catch (renegErr) {
-                console.warn('[SyncEngine] Audio renegotiation notice:', renegErr);
-              }
-            }
+            needsRenegotiation = true;
+          }
+
+          if (needsRenegotiation && pc.signalingState === 'stable') {
+            await this._sendOfferToPeer(targetId, pc);
           }
         }
       }
@@ -647,8 +698,14 @@ class SyncEngine {
   }
 
   _hasLiveRemoteAudioReceiver(pc) {
-    if (!pc || typeof pc.getReceivers !== 'function') return false;
-    return pc.getReceivers().some(r => r.track && r.track.kind === 'audio' && r.track.readyState === 'live');
+    if (!pc || typeof pc.getTransceivers !== 'function') return false;
+    return pc.getTransceivers().some(
+      (t) =>
+        !t.stopped &&
+        t.receiver?.track?.kind === 'audio' &&
+        t.receiver.track.readyState === 'live' &&
+        (t.currentDirection === 'sendrecv' || t.currentDirection === 'recvonly')
+    );
   }
 
   _needsSocketRelayFallback() {
@@ -828,7 +885,6 @@ class SyncEngine {
       console.log(`[SyncEngine] 📡 Peer ${targetId} connectionState: ${pc.connectionState}`);
       if (pc.connectionState === 'connected') {
         console.log(`[SyncEngine] 🎉 WebRTC Audio Connected with peer ${targetId}!`);
-        this.activeRtcAudioReceivers.add(targetId);
         this._syncRelayCaptureState();
       } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         this.activeRtcAudioReceivers.delete(targetId);
@@ -838,6 +894,7 @@ class SyncEngine {
           if (typeof pc.restartIce === 'function') {
             pc.restartIce();
           }
+          this._sendOfferToPeer(targetId, pc, { iceRestart: true });
         }
       } else if (pc.connectionState === 'disconnected') {
         this._syncRelayCaptureState();
@@ -847,7 +904,6 @@ class SyncEngine {
     pc.oniceconnectionstatechange = () => {
       console.log(`[SyncEngine] 🧊 Peer ${targetId} iceConnectionState: ${pc.iceConnectionState}`);
       if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
-        this.activeRtcAudioReceivers.add(targetId);
         this._syncRelayCaptureState();
       } else if (pc.iceConnectionState === 'failed') {
         this.activeRtcAudioReceivers.delete(targetId);
@@ -856,45 +912,36 @@ class SyncEngine {
         if (typeof pc.restartIce === 'function') {
           pc.restartIce();
         }
-        if (pc.signalingState === 'stable') {
-          pc.createOffer({ iceRestart: true, offerToReceiveAudio: true })
-            .then(offer => pc.setLocalDescription(offer))
-            .then(() => {
-              if (this.socket) {
-                this.socket.emit('webrtc_offer', { targetId, offer: pc.localDescription });
-              }
-            })
-            .catch(err => console.warn('[SyncEngine] ICE restart offer error:', err));
-        }
+        this._sendOfferToPeer(targetId, pc, { iceRestart: true });
       }
     };
 
-    // Attach local audio track if available, else add transceiver in sendrecv mode
-    if (this.localAudioStream && this.localAudioStream.getAudioTracks().length > 0) {
-      this.localAudioStream.getAudioTracks().forEach(track => {
-        pc.addTrack(track, this.localAudioStream);
-      });
-    } else {
-      try {
-        pc.addTransceiver('audio', { direction: 'sendrecv' });
-      } catch (err) {
-        console.warn('[SyncEngine] addTransceiver error:', err);
+    // IMPORTANT (Unified Plan):
+    // Only the INITIATOR adds an audio transceiver before creating the offer.
+    // The ANSWERER must NOT call addTransceiver()/addTrack() before setRemoteDescription(offer),
+    // otherwise Chromium creates a duplicate orphaned (mid: null) transceiver and sends recvonly
+    // in the answer, breaking two-way audio in one random direction!
+    // The answerer reuses the offer-created m-line via _syncAudioTransceiverOnPeer() right after setRemoteDescription().
+    if (isInitiator) {
+      if (this.localAudioStream && this.localAudioStream.getAudioTracks().some((t) => t.readyState === 'live')) {
+        this.localAudioStream.getAudioTracks().forEach((track) => {
+          pc.addTrack(track, this.localAudioStream);
+        });
+      } else {
+        try {
+          pc.addTransceiver('audio', { direction: 'sendrecv' });
+        } catch (err) {
+          console.warn('[SyncEngine] addTransceiver error:', err);
+        }
       }
     }
 
+    this.peers.set(targetId, pc);
+
     if (isInitiator) {
-      pc.createOffer({ offerToReceiveAudio: true })
-        .then(offer => pc.setLocalDescription(offer))
-        .then(() => {
-          if (this.socket) {
-            this.socket.emit('webrtc_offer', { targetId, offer: pc.localDescription });
-            console.log(`[SyncEngine] 📤 Sent webrtc_offer to ${targetId}`);
-          }
-        })
-        .catch(err => console.error('[SyncEngine] Error creating offer:', err));
+      this._sendOfferToPeer(targetId, pc);
     }
 
-    this.peers.set(targetId, pc);
     return pc;
   }
 
@@ -927,6 +974,8 @@ class SyncEngine {
     this.activeRtcAudioReceivers.delete(targetId);
     delete this.peerNextPlayTime[targetId];
     this.pendingIceCandidates.delete(targetId);
+    this.makingOffer.delete(targetId);
+    this.ignoreOffer.delete(targetId);
     this._syncRelayCaptureState();
   }
 
@@ -966,6 +1015,8 @@ class SyncEngine {
     }
     this.peers.clear();
     this.pendingIceCandidates.clear();
+    this.makingOffer.clear();
+    this.ignoreOffer.clear();
     this.hasMicPermission = false;
   }
 }
