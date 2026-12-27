@@ -495,7 +495,7 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Bulletproof Socket.IO Voice Audio Relay (ensures audio transmission across LAN / Wi-Fi routers)
+  // Bulletproof Socket.IO Voice Audio Relay (ensures audio transmission across LAN / Wi-Fi routers / strict NAT)
   socket.on('voice_audio_chunk', ({ roomId, chunk, sampleRate }) => {
     const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();
     if (!cleanRoomId || !chunk) return;
@@ -503,6 +503,15 @@ io.on('connection', (socket) => {
       senderId: socket.id,
       chunk,
       sampleRate: sampleRate || 48000,
+    });
+  });
+
+  // Receiver tells sender when inbound WebRTC RTP is blocked (e.g. one-way/symmetric NAT)
+  socket.on('voice_relay_needed', ({ targetId, needed }) => {
+    if (!targetId) return;
+    io.to(targetId).emit('voice_relay_needed', {
+      senderId: socket.id,
+      needed: Boolean(needed),
     });
   });
 
@@ -632,17 +641,9 @@ app.get('/api/ice-servers', async (req, res) => {
     }
   }
 
-  // Free OpenRelay TURN servers fallback
-  iceServers.push({
-    urls: [
-      'turn:openrelay.metered.ca:80',
-      'turn:openrelay.metered.ca:443',
-      'turn:openrelay.metered.ca:443?transport=tcp',
-    ],
-    username: 'openrelay',
-    credential: 'openrelay',
-  });
-
+  // Free public relay fallback removed because openrelay.metered.ca returns 701.
+  // Configure TURN_URL/TURN_USERNAME/TURN_CREDENTIAL or METERED_API_KEY in env for TURN;
+  // otherwise SyncEngine's RTP-verified Socket.IO relay automatically carries blocked audio.
   res.json({ iceServers });
 });
 

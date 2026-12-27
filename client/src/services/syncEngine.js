@@ -8,15 +8,6 @@ const ICE_SERVERS = [
   { urls: 'stun:stun4.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:global.stun.twilio.com:3478' },
-  {
-    urls: [
-      'turn:openrelay.metered.ca:80',
-      'turn:openrelay.metered.ca:443',
-      'turn:openrelay.metered.ca:443?transport=tcp',
-    ],
-    username: 'openrelay',
-    credential: 'openrelay',
-  },
 ];
 
 class SyncEngine {
@@ -38,8 +29,9 @@ class SyncEngine {
     this.isVoiceChatStarted = false;
     this.hasMicPermission = false;
 
-    // Dual-Engine Voice Audio properties (Socket.IO Relay + WebRTC)
+    // Dual-Engine Voice Audio properties (WebRTC P2P primary + RTP-verified Socket.IO Relay fallback)
     this.isMicActive = false;
+    this.micActivatedAt = 0;
     this.captureCtx = null;
     this.playbackCtx = null;
     this.mediaSource = null;
@@ -48,6 +40,10 @@ class SyncEngine {
     this._isRelayCapturing = false;
     this.peerNextPlayTime = {};
     this.activeRtcAudioReceivers = new Set();
+    this.peerRtcHealth = new Map(); // targetId -> { inBytes, inAt, outBytes, outAt, forceRelay }
+    this._healthTimer = null;
+    this._hasConnectedOnce = false;
+    this._lastJoinMeta = null;
 
     this.callbacks = {
       onConnect: () => {},
@@ -101,8 +97,15 @@ class SyncEngine {
       reconnectionDelay: 1000,
     });
 
+    if (typeof window !== 'undefined') {
+      window.__meowvieVoiceDiag = async () => this.getVoiceDiagnostics();
+    }
+
     this.socket.on('connect', () => {
       console.log('⚡ Socket connected:', this.socket.id);
+      const isReconnect = this._hasConnectedOnce;
+      this._hasConnectedOnce = true;
+
       // Clear stale PeerConnections from any prior socket session on reconnect
       if (this.peers.size > 0) {
         for (const [, pc] of this.peers.entries()) {
@@ -113,12 +116,31 @@ class SyncEngine {
         this.makingOffer.clear();
         this.ignoreOffer.clear();
         this.activeRtcAudioReceivers.clear();
+        this.peerRtcHealth.clear();
         this.peerNextPlayTime = {};
       }
       this.callbacks.onConnect(this.socket.id);
       this.measureRtt();
       if (this._pingTimer) clearInterval(this._pingTimer);
       this._pingTimer = setInterval(() => this.measureRtt(), 10000);
+
+      // Rejoin the room & rebuild voice peers seamlessly after a transient network blip
+      if (isReconnect && this._lastJoinMeta && this.roomId) {
+        const { username, mode } = this._lastJoinMeta;
+        this.socket.emit('join_room', { roomId: this.roomId, username, mode }, (res) => {
+          if (res && !res.error) {
+            this.currentUser = res.currentUser;
+            this.callbacks.onPresenceUpdate(res.users, res.count ?? res.users?.length ?? 1);
+            if (this.isVoiceChatStarted && Array.isArray(res.users)) {
+              for (const user of res.users) {
+                if (user.id !== this.socket.id) {
+                  this._ensurePeerConnection(user.id);
+                }
+              }
+            }
+          }
+        });
+      }
     });
 
     this.socket.on('sync_pong', ({ clientSentAt } = {}) => {
@@ -322,25 +344,30 @@ class SyncEngine {
     });
 
     this.socket.on('voice_start', ({ senderId }) => {
+      const h = this._getPeerHealth(senderId);
+      h.remoteSpeakingSince = Date.now();
       this.callbacks.onVoiceStart(senderId);
     });
 
     this.socket.on('voice_end', ({ senderId }) => {
+      const h = this._getPeerHealth(senderId);
+      h.remoteSpeakingSince = 0;
       this.callbacks.onVoiceEnd(senderId);
     });
 
-    // Dual-Engine: Socket.IO Voice Audio Chunk Relay (used strictly as fallback when WebRTC audio is unavailable)
+    this.socket.on('voice_relay_needed', ({ senderId, needed }) => {
+      if (!senderId) return;
+      const h = this._getPeerHealth(senderId);
+      h.remoteNeedsRelay = Boolean(needed);
+      this._syncRelayCaptureState();
+    });
+
+    // Dual-Engine: Socket.IO Voice Audio Chunk Relay
+    // Only drop fallback chunks when REAL WebRTC inbound RTP audio bytes are flowing from that peer!
     this.socket.on('voice_audio_chunk', ({ senderId, chunk, sampleRate }) => {
       if (!this.socket || senderId === this.socket.id) return;
 
-      const pc = this.peers.get(senderId);
-      const isRtcConnected = Boolean(
-        pc &&
-        (pc.connectionState === 'connected' ||
-          pc.iceConnectionState === 'connected' ||
-          pc.iceConnectionState === 'completed')
-      );
-      if (isRtcConnected && (this.activeRtcAudioReceivers.has(senderId) || this._hasLiveRemoteAudioReceiver(pc))) {
+      if (this._isRtcInboundFlowing(senderId)) {
         // Reset fallback playhead so stale timestamps never accumulate an echo tail
         delete this.peerNextPlayTime[senderId];
         return;
@@ -359,6 +386,7 @@ class SyncEngine {
       if (!this.socket) this.init();
 
       this.roomId = roomId.trim().toLowerCase();
+      this._lastJoinMeta = { username, mode };
       this.socket.emit('join_room', { roomId: this.roomId, username, mode }, (response) => {
         if (response && response.error) {
           reject(new Error(response.error));
@@ -490,10 +518,16 @@ class SyncEngine {
   }
 
   resumeAudio() {
-    if (this.playbackCtx && this.playbackCtx.state === 'suspended') {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx && (!this.playbackCtx || this.playbackCtx.state === 'closed')) {
+        this.playbackCtx = new AudioCtx();
+      }
+    } catch (_) {}
+    if (this.playbackCtx && (this.playbackCtx.state === 'suspended' || this.playbackCtx.state === 'interrupted')) {
       this.playbackCtx.resume().catch(() => {});
     }
-    if (this.captureCtx && this.captureCtx.state === 'suspended') {
+    if (this.captureCtx && (this.captureCtx.state === 'suspended' || this.captureCtx.state === 'interrupted')) {
       this.captureCtx.resume().catch(() => {});
     }
   }
@@ -683,10 +717,17 @@ class SyncEngine {
     }
 
     this.isMicActive = Boolean(enabled);
+    if (enabled) {
+      this.micActivatedAt = Date.now();
+    }
     this.localAudioStream.getAudioTracks().forEach(track => {
       track.enabled = Boolean(enabled);
     });
 
+    if (enabled) {
+      this._ensureHealthMonitor();
+      this._pollRtcHealth();
+    }
     this._syncRelayCaptureState();
 
     console.log(`[SyncEngine] 🎤 Microphone ${enabled ? 'ENABLED' : 'MUTED'}`);
@@ -695,6 +736,153 @@ class SyncEngine {
       this.socket.emit(enabled ? 'voice_start' : 'voice_end', { roomId: this.roomId });
     }
     return true;
+  }
+
+  _getPeerHealth(targetId) {
+    let h = this.peerRtcHealth.get(targetId);
+    if (!h) {
+      h = { inBytes: 0, inAt: 0, outBytes: 0, outAt: 0, forceRelay: false, remoteSpeakingSince: 0, remoteNeedsRelay: false, sentNeedRelay: null };
+      this.peerRtcHealth.set(targetId, h);
+    }
+    return h;
+  }
+
+  _isRtcInboundFlowing(senderId) {
+    const pc = this.peers.get(senderId);
+    if (!pc) return false;
+    const rtcUp =
+      pc.connectionState === 'connected' ||
+      pc.iceConnectionState === 'connected' ||
+      pc.iceConnectionState === 'completed';
+    if (!rtcUp) return false;
+    const h = this.peerRtcHealth.get(senderId);
+    return Boolean(h && h.inBytes > 0 && Date.now() - h.inAt < 3500);
+  }
+
+  _ensureHealthMonitor() {
+    if (this._healthTimer) return;
+    this._healthTimer = setInterval(() => {
+      this._pollRtcHealth();
+    }, 1000);
+  }
+
+  async _pollRtcHealth() {
+    if (this.peers.size === 0) {
+      if (this._healthTimer) {
+        clearInterval(this._healthTimer);
+        this._healthTimer = null;
+      }
+      return;
+    }
+    const now = Date.now();
+    for (const [targetId, pc] of this.peers.entries()) {
+      if (!pc || typeof pc.getStats !== 'function') continue;
+      try {
+        const stats = await pc.getStats();
+        let inBytes = 0;
+        let outBytes = 0;
+        stats.forEach((s) => {
+          if (s.type === 'inbound-rtp' && s.kind === 'audio') inBytes += s.bytesReceived || 0;
+          if (s.type === 'outbound-rtp' && s.kind === 'audio') outBytes += s.bytesSent || 0;
+        });
+
+        const h = this._getPeerHealth(targetId);
+        if (inBytes > h.inBytes) {
+          h.inBytes = inBytes;
+          h.inAt = now;
+          if (h.sentNeedRelay !== false && this.socket) {
+            h.sentNeedRelay = false;
+            this.socket.emit('voice_relay_needed', { targetId, needed: false });
+          }
+        } else if (
+          h.remoteSpeakingSince > 0 &&
+          now - Math.max(h.remoteSpeakingSince, h.inAt) > 1400 &&
+          h.sentNeedRelay !== true &&
+          this.socket
+        ) {
+          // Partner is actively speaking yet we received 0 new WebRTC audio bytes -> ask partner to send relay!
+          h.sentNeedRelay = true;
+          this.socket.emit('voice_relay_needed', { targetId, needed: true });
+        }
+        if (outBytes > h.outBytes) {
+          h.outBytes = outBytes;
+          h.outAt = now;
+          h.forceRelay = false;
+        } else if (this.isMicActive && now - Math.max(this.micActivatedAt, h.outAt) > 1200) {
+          // Mic has been live >1.2s yet WebRTC outbound bytes aren't advancing -> turn on relay fallback!
+          h.forceRelay = true;
+        }
+      } catch (_) {}
+    }
+    this._syncRelayCaptureState();
+  }
+
+  async getVoiceDiagnostics() {
+    const peers = {};
+    for (const [id, pc] of this.peers.entries()) {
+      const stats = { outBytes: 0, outPkts: 0, inBytes: 0, inPkts: 0, audioEnergy: 0, candPair: null };
+      try {
+        const st = await pc.getStats();
+        st.forEach((s) => {
+          if (s.type === 'outbound-rtp' && s.kind === 'audio') {
+            stats.outBytes += s.bytesSent || 0;
+            stats.outPkts += s.packetsSent || 0;
+          }
+          if (s.type === 'inbound-rtp' && s.kind === 'audio') {
+            stats.inBytes += s.bytesReceived || 0;
+            stats.inPkts += s.packetsReceived || 0;
+            stats.audioEnergy += s.totalAudioEnergy || 0;
+          }
+          if (s.type === 'candidate-pair' && s.nominated) {
+            stats.candPair = { state: s.state, bytesSent: s.bytesSent, bytesReceived: s.bytesReceived };
+          }
+        });
+      } catch (_) {}
+      peers[id] = {
+        connState: pc.connectionState,
+        iceState: pc.iceConnectionState,
+        sigState: pc.signalingState,
+        transceivers: pc.getTransceivers?.().map((t) => ({
+          mid: t.mid,
+          dir: t.direction,
+          cur: t.currentDirection,
+          txEnabled: t.sender.track?.enabled,
+          txReady: t.sender.track?.readyState,
+          rxMuted: t.receiver.track?.muted,
+          rxReady: t.receiver.track?.readyState,
+        })) || [],
+        health: this.peerRtcHealth.get(id) || null,
+        stats,
+      };
+    }
+    return {
+      socketId: this.socket?.id || null,
+      roomId: this.roomId,
+      isMicActive: this.isMicActive,
+      relayCapturing: this._isRelayCapturing,
+      hasLocalStream: Boolean(this.localAudioStream),
+      localTracks: this.localAudioStream?.getAudioTracks().map((t) => ({
+        enabled: t.enabled,
+        muted: t.muted,
+        readyState: t.readyState,
+        label: t.label,
+      })) || [],
+      playbackCtxState: this.playbackCtx?.state || null,
+      peers,
+      audioEls: typeof document !== 'undefined'
+        ? [...document.querySelectorAll('audio')].map((a) => ({
+            paused: a.paused,
+            muted: a.muted,
+            vol: a.volume,
+            readyState: a.readyState,
+            tracks: a.srcObject?.getAudioTracks().map((t) => ({
+              enabled: t.enabled,
+              muted: t.muted,
+              readyState: t.readyState,
+            })) || [],
+          }))
+        : [],
+    };
   }
 
   _hasLiveRemoteAudioReceiver(pc) {
@@ -710,12 +898,13 @@ class SyncEngine {
 
   _needsSocketRelayFallback() {
     if (this.peers.size === 0) return false;
-    for (const pc of this.peers.values()) {
+    for (const [targetId, pc] of this.peers.entries()) {
       const rtcUp =
         pc.connectionState === 'connected' ||
         pc.iceConnectionState === 'connected' ||
         pc.iceConnectionState === 'completed';
-      if (!rtcUp) return true;
+      const h = this.peerRtcHealth.get(targetId);
+      if (!rtcUp || h?.forceRelay || h?.remoteNeedsRelay) return true;
     }
     return false;
   }
@@ -811,7 +1000,15 @@ class SyncEngine {
         this.playbackCtx.resume().catch(() => {});
       }
 
-      const int16 = new Int16Array(chunk);
+      let int16;
+      if (chunk instanceof ArrayBuffer) {
+        int16 = new Int16Array(chunk);
+      } else if (ArrayBuffer.isView(chunk)) {
+        const copy = chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength);
+        int16 = new Int16Array(copy);
+      } else {
+        return;
+      }
       if (int16.length === 0) return;
 
       const float32 = new Float32Array(int16.length);
@@ -937,6 +1134,7 @@ class SyncEngine {
     }
 
     this.peers.set(targetId, pc);
+    this._ensureHealthMonitor();
 
     if (isInitiator) {
       this._sendOfferToPeer(targetId, pc);
@@ -972,6 +1170,7 @@ class SyncEngine {
       this.peers.delete(targetId);
     }
     this.activeRtcAudioReceivers.delete(targetId);
+    this.peerRtcHealth.delete(targetId);
     delete this.peerNextPlayTime[targetId];
     this.pendingIceCandidates.delete(targetId);
     this.makingOffer.delete(targetId);
@@ -1013,6 +1212,11 @@ class SyncEngine {
         console.warn(err);
       }
     }
+    if (this._healthTimer) {
+      clearInterval(this._healthTimer);
+      this._healthTimer = null;
+    }
+    this.peerRtcHealth.clear();
     this.peers.clear();
     this.pendingIceCandidates.clear();
     this.makingOffer.clear();

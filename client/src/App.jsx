@@ -574,8 +574,14 @@ export default function App() {
         if (!syncEngine.localAudioStream) {
           await syncEngine.acquireLocalMedia();
         }
+        // User may have released Ctrl/button while browser permission prompt was open
+        if (!isMicActiveRef.current) return;
         const ok = await syncEngine.setMicEnabled(true);
         if (ok) {
+          if (!isMicActiveRef.current) {
+            syncEngine.setMicEnabled(false);
+            return;
+          }
           setActiveSpeakers(prev => new Set([...prev, 'local']));
         } else {
           showToast('Microphone access required to speak.');
@@ -657,8 +663,9 @@ export default function App() {
   // Join Room Handler
   const handleJoinRoom = async (targetRoomId, username, initialMode = null) => {
     try {
-      // Pre-unlock film AudioContext during the real Create/Join Room click gesture
+      // Pre-unlock film & voice AudioContexts during the real Create/Join Room click gesture
       unlockFilmAudioContext();
+      syncEngine.resumeAudio();
       const response = await syncEngine.joinRoom(targetRoomId, username, initialMode);
       setRoomId(response.roomId);
       setCurrentUser(response.currentUser);
