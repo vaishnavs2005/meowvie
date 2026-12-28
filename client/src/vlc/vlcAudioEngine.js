@@ -11,7 +11,7 @@ import { vlcAudioWasmCore } from './vlcWasmCore.js';
 
 const GRID_SECONDS = 8;
 const SAMPLE_RATE = 48000;
-const MAX_CACHED_CHUNKS = 32; // ~4.2 minutes around playhead
+const MAX_CACHED_CHUNKS = 20; // ~2.6 minutes around playhead (lean RAM across multi-hour movies)
 
 // Shared silent film AudioContext pre-unlocked on early room/file user gestures
 // so remote playback starts with sound immediately and zero pop-ups.
@@ -76,6 +76,7 @@ export class VlcAudioEngine {
     this._lastWatchdogWallMs = 0;
     this._lastWatchdogVideoTime = -1;
     this._consecutiveDecodeErrors = 0;
+    this._nextRetryAtMs = 0;
 
     // Grid-aligned chunk cache: `${audioIndex}:${blockIdx}` -> { blockIdx, startSec, endSec, duration, audioBuffer, left, right, sampleRate, frames }
     this.chunkCache = new Map();
@@ -167,6 +168,8 @@ export class VlcAudioEngine {
       this.ctx = null;
       this.gainNode = null;
       this.compressorNode = null;
+      this._captureDest = null;
+      this._captureDestCtx = null;
       if (oldCtx === sharedUnlockedCtx) {
         sharedUnlockedCtx = null;
       }
@@ -271,6 +274,7 @@ export class VlcAudioEngine {
       this.scheduledUntilMediaTime = 0;
       this.awaitingSeekDecode = false;
       this._consecutiveDecodeErrors = 0;
+      this._nextRetryAtMs = 0;
       this._lastWatchdogCtxTime = -1;
       this._lastWatchdogWallMs = 0;
     }
@@ -300,6 +304,12 @@ export class VlcAudioEngine {
       this.chunkCache.delete(key);
     } else if (this.chunkCache.size >= MAX_CACHED_CHUNKS) {
       const oldestKey = this.chunkCache.keys().next().value;
+      const oldest = this.chunkCache.get(oldestKey);
+      if (oldest) {
+        oldest.audioBuffer = null;
+        oldest.left = null;
+        oldest.right = null;
+      }
       this.chunkCache.delete(oldestKey);
     }
     this.chunkCache.set(key, chunk);
@@ -390,13 +400,16 @@ export class VlcAudioEngine {
 
         if (lastErr) {
           this._consecutiveDecodeErrors++;
-          if (this._consecutiveDecodeErrors >= 2 && this.onFatalError) {
+          const backoffMs = Math.min(8000, 1500 * this._consecutiveDecodeErrors);
+          this._nextRetryAtMs = Date.now() + backoffMs;
+          if (this._consecutiveDecodeErrors === 2 && this.onFatalError) {
             this.onFatalError(lastErr, { blockIdx, audioIndex: targetAudioIndex });
           }
           return null;
         }
 
         this._consecutiveDecodeErrors = 0;
+        this._nextRetryAtMs = 0;
         if (!decoded || decoded.frames === 0) {
           return null;
         }
@@ -680,8 +693,14 @@ export class VlcAudioEngine {
       }
     }
 
-    // Recovery watchdog: if audio pipeline stalled silently with no active sources, restart cleanly
-    if (this.activeSources.size === 0 && !this.isPumping && !this.awaitingSeekDecode && this._consecutiveDecodeErrors < 2) {
+    // Recovery watchdog: if audio pipeline stalled silently with no active sources, restart cleanly.
+    // Never give up permanently after transient/WASM errors — retry with bounded backoff after resetting worker!
+    if (
+      this.activeSources.size === 0 &&
+      !this.isPumping &&
+      !this.awaitingSeekDecode &&
+      Date.now() >= (this._nextRetryAtMs || 0)
+    ) {
       this.startAt(videoCurrentTime, nextRate);
       return;
     }

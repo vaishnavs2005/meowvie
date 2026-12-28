@@ -16,7 +16,7 @@ import {
 import { parseVlcSubtitles } from './vlcSubtitleParser.js';
 
 class VlcWasmCore {
-  constructor() {
+  constructor({ maxExecsBeforeRecycle = 0, execTimeoutMs = 15000 } = {}) {
     this.ffmpeg = null;
     this.loadPromise = null;
     this.loaded = false;
@@ -26,6 +26,9 @@ class VlcWasmCore {
     this.queue = Promise.resolve();
     this.logListeners = new Set();
     this.progressListeners = new Set();
+    this.execCount = 0;
+    this.maxExecsBeforeRecycle = maxExecsBeforeRecycle;
+    this.execTimeoutMs = execTimeoutMs;
   }
 
   getFileKey(file) {
@@ -45,6 +48,7 @@ class VlcWasmCore {
     this.mountedFile = null;
     this.mountedFileKey = null;
     this.mountedPath = null;
+    this.execCount = 0;
     if (old && typeof old.terminate === 'function') {
       try {
         old.terminate();
@@ -312,15 +316,26 @@ class VlcWasmCore {
       ];
 
       let ret;
+      let timeoutId = null;
       try {
-        ret = await ffmpeg.exec(args);
+        const execPromise = ffmpeg.exec(args);
+        const timeoutPromise = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reject(new Error(`Audio decode timed out after ${this.execTimeoutMs}ms`));
+          }, this.execTimeoutMs);
+        });
+        ret = await Promise.race([execPromise, timeoutPromise]);
       } catch (execErr) {
-        if (this.isFatalRuntimeError(execErr)) {
-          this.reset();
-        }
+        // Always terminate and reset the worker on crash, runtime error, or hang/timeout
+        // so the serial queue never deadlocks and the next retry starts fresh!
+        this.reset();
         throw execErr;
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
       }
+
       if (ret !== 0) {
+        this.reset();
         throw new Error(`Audio decode exited with code ${ret}`);
       }
 
@@ -329,31 +344,40 @@ class VlcWasmCore {
         await ffmpeg.deleteFile(outPath);
       } catch (_) {}
 
-      if (!rawBytes || rawBytes.byteLength < 8) {
-        return { left: new Float32Array(0), right: new Float32Array(0), sampleRate, duration: 0 };
+      // Copy into JS-owned buffers BEFORE potentially recycling the WASM worker
+      let result = { left: new Float32Array(0), right: new Float32Array(0), sampleRate, frames: 0, duration: 0 };
+      if (rawBytes && rawBytes.byteLength >= 8) {
+        const aligned = rawBytes.byteOffset % 4 === 0
+          ? rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength)
+          : new Uint8Array(rawBytes).buffer;
+        const interleaved = new Float32Array(aligned);
+        const frames = Math.floor(interleaved.length / 2);
+        const left = new Float32Array(frames);
+        const right = new Float32Array(frames);
+
+        for (let i = 0; i < frames; i++) {
+          left[i] = interleaved[i * 2];
+          right[i] = interleaved[i * 2 + 1];
+        }
+
+        result = {
+          left,
+          right,
+          sampleRate,
+          frames,
+          duration: frames / sampleRate,
+        };
       }
 
-      // Ensure byteOffset alignment for Float32Array
-      const aligned = rawBytes.byteOffset % 4 === 0
-        ? rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength)
-        : new Uint8Array(rawBytes).buffer;
-      const interleaved = new Float32Array(aligned);
-      const frames = Math.floor(interleaved.length / 2);
-      const left = new Float32Array(frames);
-      const right = new Float32Array(frames);
-
-      for (let i = 0; i < frames; i++) {
-        left[i] = interleaved[i * 2];
-        right[i] = interleaved[i * 2 + 1];
+      // Proactively recycle the long-lived audio WASM worker every ~8 minutes (60 x 8s chunks)
+      // to prevent Emscripten heap/FS growth from silently killing audio around ~15 minutes!
+      this.execCount++;
+      if (this.maxExecsBeforeRecycle > 0 && this.execCount >= this.maxExecsBeforeRecycle) {
+        console.log(`[VLC WASM] Recycling audio decoder worker after ${this.execCount} chunks to keep memory flat`);
+        this.reset();
       }
 
-      return {
-        left,
-        right,
-        sampleRate,
-        frames,
-        duration: frames / sampleRate,
-      };
+      return result;
     }, shouldCancel);
   }
 
@@ -648,5 +672,6 @@ class VlcWasmCore {
 }
 
 export const vlcWasmCore = new VlcWasmCore();
-// Dedicated parallel worker for low-latency audio decoding so audio seeks never wait behind MSE video remuxes
-export const vlcAudioWasmCore = new VlcWasmCore();
+// Dedicated parallel worker for low-latency audio decoding so audio seeks never wait behind MSE video remuxes.
+// Proactively recycles every 60 chunks (~8 min) with a 12s hang timeout so marathon movies never lose sound at ~15 min.
+export const vlcAudioWasmCore = new VlcWasmCore({ maxExecsBeforeRecycle: 60, execTimeoutMs: 12000 });

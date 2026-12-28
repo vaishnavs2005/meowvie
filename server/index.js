@@ -713,6 +713,9 @@ app.use(express.static(distPath, {
       res.setHeader('Expires', '0');
     } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } else if (filePath.includes(`${path.sep}ffmpeg${path.sep}`) || filePath.includes(`${path.sep}hevcjs${path.sep}`)) {
+      // Cache WASM binaries locally so worker recycling reloads instantly from disk cache (0 network transfer)
+      res.setHeader('Cache-Control', 'public, max-age=604800');
     }
   },
 }));
