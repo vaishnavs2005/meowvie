@@ -20,6 +20,78 @@ const LOOKAHEAD_SECONDS = 24;
 const KEEP_BEHIND_SECONDS = 35;
 const KEEP_AHEAD_SECONDS = 90;
 
+/**
+ * Split a fragmented MP4 byte buffer into its init segment (ftyp+moov) and media segment (moof+mdat...).
+ */
+export function splitFmp4InitAndMedia(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 0;
+  while (offset + 8 <= bytes.byteLength) {
+    let size = view.getUint32(offset);
+    const type = String.fromCharCode(
+      bytes[offset + 4],
+      bytes[offset + 5],
+      bytes[offset + 6],
+      bytes[offset + 7]
+    );
+    if (type === 'moof') {
+      return {
+        initSegment: bytes.slice(0, offset),
+        mediaSegment: bytes.slice(offset),
+      };
+    }
+    if (size === 1) {
+      if (offset + 16 > bytes.byteLength) break;
+      const hi = view.getUint32(offset + 8);
+      const lo = view.getUint32(offset + 12);
+      size = hi * 4294967296 + lo;
+    } else if (size === 0) {
+      break;
+    }
+    if (size < 8 || offset + size > bytes.byteLength) break;
+    offset += size;
+  }
+  return { initSegment: null, mediaSegment: bytes };
+}
+
+/**
+ * Patch every moof/traf/tfdt baseMediaDecodeTime to 0 so independent remuxed slices
+ * always start cleanly at 0 before SourceBuffer.timestampOffset places them on the timeline.
+ */
+function zeroTfdtInMedia(bytes) {
+  const out = bytes.slice();
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  const walk = (start, end) => {
+    let off = start;
+    while (off + 8 <= end) {
+      let size = view.getUint32(off);
+      const hdr = size === 1 ? 16 : 8;
+      if (size === 1) {
+        if (off + 16 > end) break;
+        size = view.getUint32(off + 8) * 4294967296 + view.getUint32(off + 12);
+      } else if (size === 0) {
+        size = end - off;
+      }
+      if (size < hdr || off + size > end) break;
+      const type = String.fromCharCode(out[off + 4], out[off + 5], out[off + 6], out[off + 7]);
+      if (type === 'moof' || type === 'traf') {
+        walk(off + hdr, off + size);
+      } else if (type === 'tfdt' && off + hdr + 8 <= off + size) {
+        const version = out[off + hdr];
+        if (version === 0) {
+          view.setUint32(off + hdr + 4, 0);
+        } else if (version === 1 && off + hdr + 12 <= off + size) {
+          view.setUint32(off + hdr + 4, 0);
+          view.setUint32(off + hdr + 8, 0);
+        }
+      }
+      off += size;
+    }
+  };
+  walk(0, out.byteLength);
+  return out;
+}
+
 export class VlcMseVideoEngine {
   constructor() {
     this.videoEl = null;
@@ -33,6 +105,12 @@ export class VlcMseVideoEngine {
     this.sourceBuffer = null;
     this.objectUrl = null;
     this.mimeCodec = null;
+
+    // Optional @hevcjs/core software HEVC -> WebCodecs H.264 bridge (for laptops without hardware HEVC!)
+    this.hevcBridge = null;
+    this.useHevcSoftwareBridge = false;
+    this.hevcInitAppended = false;
+    this.hevcH264Init = null;
 
     this.destroyed = false;
     this.generation = 0;
@@ -92,6 +170,55 @@ export class VlcMseVideoEngine {
         ? seg0Result.mimeCandidates
         : [seg0Result.mimeCodec];
       let chosenMime = candidates.find((m) => window.MediaSource.isTypeSupported(m)) || null;
+      let firstSegmentBytes = seg0Result.bytes;
+
+      // Built-in WASM SIMD + WebCodecs HEVC -> H.264 fallback (works on ANY laptop with zero extensions/GPU HEVC!)
+      const isHevc = /hevc|h265/i.test(String(vCodec));
+      if (!chosenMime && isHevc && typeof window.VideoEncoder !== 'undefined') {
+        try {
+          if (onStatus) onStatus('Engaging built-in HEVC WASM decoder (no HEVC hardware required)...');
+          const { initSegment, mediaSegment } = splitFmp4InitAndMedia(seg0Result.bytes);
+          if (initSegment && mediaSegment.byteLength > 0) {
+            const { TranscodeWorkerClient } = await import('@hevcjs/core');
+            const origin = window.location.origin;
+            const bridge = new TranscodeWorkerClient({
+              workerUrl: `${origin}/hevcjs/transcode-worker.js`,
+              wasmUrl: `${origin}/hevcjs/hevc-decode.js`,
+              wasmBinaryUrl: `${origin}/hevcjs/hevc-decode.wasm`,
+            });
+            await bridge.waitReady();
+            const initRes = await bridge.prepareInit(initSegment);
+            if (initRes?.codec && window.MediaSource.isTypeSupported(initRes.codec)) {
+              const transcodedSeg0 = await bridge.processMediaSegment(zeroTfdtInMedia(mediaSegment));
+              if (transcodedSeg0 && transcodedSeg0.byteLength > 0) {
+                this.hevcBridge = bridge;
+                this.useHevcSoftwareBridge = true;
+                this.hevcH264Init = initRes.initSegment;
+                this.hevcInitAppended = false;
+                chosenMime = initRes.codec;
+                firstSegmentBytes = zeroTfdtInMedia(transcodedSeg0);
+                // Cache already-transcoded seg 0 so it isn't decoded twice
+                this.segmentCache.set(0, {
+                  ...seg0Result,
+                  bytes: firstSegmentBytes,
+                  alreadyTranscoded: true,
+                });
+              } else {
+                bridge.destroy();
+              }
+            } else {
+              bridge.destroy();
+            }
+          }
+        } catch (hevcErr) {
+          console.warn('[VLC MSE] @hevcjs/core software HEVC bridge unavailable:', hevcErr);
+          if (this.hevcBridge) {
+            try { this.hevcBridge.destroy(); } catch (_) {}
+            this.hevcBridge = null;
+          }
+          this.useHevcSoftwareBridge = false;
+        }
+      }
 
       if (!chosenMime) {
         const err = new Error(`Browser MediaSource does not support video codec: ${candidates[0]} (${vCodec})`);
@@ -135,9 +262,25 @@ export class VlcMseVideoEngine {
         this.sourceBuffer.mode = 'segments';
       } catch (_) {}
 
+      // If using @hevcjs/core H.264 bridge, append the H.264 init segment once before any media segments
+      if (this.useHevcSoftwareBridge && this.hevcH264Init && !this.hevcInitAppended) {
+        await this.runSourceBufferOp((sb) => {
+          try {
+            sb.appendBuffer(this.hevcH264Init);
+            this.hevcInitAppended = true;
+          } catch (err) {
+            console.warn('[VLC MSE] H.264 init append warning:', err);
+          }
+        }, gen);
+      }
+
       // Append Segment 0 immediately
       const cached0 = this.segmentCache.get(0) || seg0Result;
-      await this.appendSegmentToBuffer(cached0.actualStartTimeSec ?? this.segments[0].startTimeSec, cached0.bytes, gen);
+      await this.appendSegmentToBuffer(
+        cached0.actualStartTimeSec ?? this.segments[0].startTimeSec,
+        this.useHevcSoftwareBridge ? firstSegmentBytes : cached0.bytes,
+        gen
+      );
 
       if (this.destroyed || gen !== this.generation) return;
 
@@ -198,7 +341,17 @@ export class VlcMseVideoEngine {
 
         if (this.destroyed || gen !== this.generation || !res) return null;
 
-        const enriched = { ...res, actualStartTimeSec };
+        let outBytes = res.bytes;
+        let alreadyTranscoded = false;
+        if (this.useHevcSoftwareBridge && this.hevcBridge) {
+          const { mediaSegment } = splitFmp4InitAndMedia(res.bytes);
+          const transcoded = await this.hevcBridge.processMediaSegment(zeroTfdtInMedia(mediaSegment));
+          if (this.destroyed || gen !== this.generation || !transcoded) return null;
+          outBytes = zeroTfdtInMedia(transcoded);
+          alreadyTranscoded = true;
+        }
+
+        const enriched = { ...res, bytes: outBytes, actualStartTimeSec, alreadyTranscoded };
 
         // Keep max 12 segments cached in JS heap
         if (this.segmentCache.size >= 12) {
@@ -403,6 +556,16 @@ export class VlcMseVideoEngine {
     this.pendingTargetTime = null;
     this.remuxPromises.clear();
     this.segmentCache.clear();
+
+    if (this.hevcBridge) {
+      try {
+        this.hevcBridge.destroy();
+      } catch (_) {}
+      this.hevcBridge = null;
+    }
+    this.useHevcSoftwareBridge = false;
+    this.hevcInitAppended = false;
+    this.hevcH264Init = null;
 
     if (this.mediaSource) {
       try {
