@@ -11,7 +11,6 @@ import {
   Minimize,
   Upload,
   Film,
-  Sun,
   Lock,
   Crown,
   AlertTriangle,
@@ -25,6 +24,7 @@ import {
 } from 'lucide-react';
 import FloatingReactions from './FloatingReactions';
 import FullscreenChatOverlay from './FullscreenChatOverlay';
+import MovieRatingPopup from './MovieRatingPopup';
 import ProjectorStartupOverlay from './ProjectorStartupOverlay';
 import VlcSubtitleOverlay, { DEFAULT_SUBTITLE_STYLE } from './VlcSubtitleOverlay';
 import { VlcAudioMenu, VlcSubtitleMenu } from './VlcTrackMenu';
@@ -38,6 +38,7 @@ import { videoStreamBridge } from '../services/videoStreamBridge';
 
 const SUBTITLE_FILE_REGEX = /\.(srt|vtt|ass|ssa|sub|sbv)$/i;
 const MAX_AUTO_REMUX_BYTES = 750 * 1024 * 1024; // 750 MB safety bound for full-file WASM remux
+const RATING_WINDOW_SEC = 420; // Last 7 minutes of the movie
 
 function formatTime(seconds) {
   if (!isFinite(seconds) || seconds === null || seconds < 0) return '00:00';
@@ -72,6 +73,11 @@ export default function VideoPlayer({
   isResyncing = false,
   partnerPresent = false,
   roomId = null,
+  roomMovieName = '',
+  onRatingReset,
+  onRatingPrompt,
+  onRatingDismiss,
+  onRatingSubmitted,
   toasts = [],
   onDismissToast,
   onFullscreenChange,
@@ -117,9 +123,11 @@ export default function VideoPlayer({
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [ambientGlow, setAmbientGlow] = useState(true);
   const [isGeneratingDemo, setIsGeneratingDemo] = useState(false);
   const [videoError, setVideoError] = useState(null);
+  const [showRatingPopup, setShowRatingPopup] = useState(false);
+  const ratingSessionRef = useRef(0);
+  const ratingHandledSessionRef = useRef(-1);
 
   // VLC Media Metadata & Audio Engine State
   const [mediaInfo, setMediaInfo] = useState(null);
@@ -331,7 +339,7 @@ export default function VideoPlayer({
             if (!v || !partnerVideoStreamRef.current) return;
             v.srcObject = partnerVideoStreamRef.current;
             v.muted = isMutedRef.current;
-            v.play().then(() => setIsPlaying(true)).catch(() => {});
+            v.play().then(() => setIsPlaying(true)).catch(() => { });
           }, 0);
           if (onShowToast) onShowToast('📺 Connected to partner’s live video stream!');
         },
@@ -991,6 +999,9 @@ export default function VideoPlayer({
     setVideoName(file.name);
     setIsPlaying(false);
     setCurrentTime(0);
+    ratingSessionRef.current += 1;
+    setShowRatingPopup(false);
+    if (onRatingReset) onRatingReset();
 
     // Trigger Cinema Projector Startup Animation
     triggerProjectorStartup();
@@ -1196,6 +1207,34 @@ export default function VideoPlayer({
     }
 
     checkNoVisualDuringPlayback(video);
+
+    // Show rating prompt automatically during the last 7 minutes (or final 20% for shorter clips >= 30s)
+    const effectiveDuration = (
+      isFinite(video.duration) && video.duration > 0
+        ? video.duration
+        : (duration || sampleDurationRef.current || mediaInfoRef.current?.duration || 0)
+    );
+    if (
+      videoSrc &&
+      !videoError &&
+      !remuxState.active &&
+      effectiveDuration > 0 &&
+      cur > 0 &&
+      ratingHandledSessionRef.current !== ratingSessionRef.current
+    ) {
+      const remaining = effectiveDuration - cur;
+      const inRatingWindow = effectiveDuration > RATING_WINDOW_SEC
+        ? remaining <= RATING_WINDOW_SEC
+        : effectiveDuration >= 30 && remaining <= effectiveDuration * 0.2;
+      if (inRatingWindow) {
+        if (!showRatingPopup) {
+          setShowRatingPopup(true);
+          if (onRatingPrompt) {
+            onRatingPrompt(displayMovieTitle || currentFileNameRef.current || 'this movie');
+          }
+        }
+      }
+    }
 
     if (video.buffered.length > 0) {
       for (let i = video.buffered.length - 1; i >= 0; i--) {
@@ -1679,6 +1718,8 @@ export default function VideoPlayer({
     }
   };
 
+  const customMovieTitle = typeof roomMovieName === 'string' ? roomMovieName.trim() : '';
+  const displayMovieTitle = customMovieTitle || videoName;
   const activeAudioTrack = mediaInfo?.audioTracks?.[selectedAudioTrackIndex];
   const totalSubCount = (mediaInfo?.subtitleTracks?.length || 0) + importedSubtitles.length;
   const controlsAreVisible = Boolean(activeMenu || (isBottomBarHovered && (!isFullscreen || isCursorActive)));
@@ -1691,10 +1732,6 @@ export default function VideoPlayer({
 
   return (
     <div className="player-wrapper" onDrop={handleDrop} onDragOver={handleDragOver}>
-      {!isFullscreen && (
-        <div className={`ambient-glow ${!ambientGlow || !isPlaying ? 'dim' : ''}`} />
-      )}
-
       <div
         className={`video-container ${isFullscreen ? 'is-fullscreen' : ''} ${isControlsHidden ? 'controls-hidden' : ''}`}
         ref={containerRef}
@@ -1718,6 +1755,30 @@ export default function VideoPlayer({
           onSendReaction={onSendReaction}
           onSeekToTime={onSeekToTime}
         />
+
+        {showRatingPopup && videoSrc && !videoError && !remuxState.active && (
+          <MovieRatingPopup
+            movieTitle={displayMovieTitle || currentFileNameRef.current || 'this movie'}
+            aboveChatIcon={isFullscreen}
+            isDimmed={isFullscreen && !showFullscreenChatIcon}
+            onSend={({ score, movieTitle, comment }) => {
+              ratingHandledSessionRef.current = ratingSessionRef.current;
+              setShowRatingPopup(false);
+              if (onRatingSubmitted) onRatingSubmitted();
+              if (onSendMessage) {
+                onSendMessage(comment || '', { score, movieTitle });
+              }
+              if (onShowToast) {
+                onShowToast(`⭐ Rated ${movieTitle} ${score.toFixed(1)}/5!`);
+              }
+            }}
+            onDismiss={() => {
+              ratingHandledSessionRef.current = ratingSessionRef.current;
+              setShowRatingPopup(false);
+              if (onRatingDismiss) onRatingDismiss();
+            }}
+          />
+        )}
 
         {isFullscreen && toasts && toasts.length > 0 && (
           <div className="toast-container fullscreen-toast-container" aria-live="polite">
@@ -1818,7 +1879,8 @@ export default function VideoPlayer({
         {showProjectorStartup && videoSrc && !remuxState.active && (
           <ProjectorStartupOverlay
             key={projectorAnimKey}
-            movieTitle={videoName}
+            movieTitle={displayMovieTitle}
+            isCustomTitle={Boolean(customMovieTitle)}
             duration={duration || videoRef.current?.duration || sampleDurationRef.current || mediaInfo?.duration || 0}
             onComplete={handleProjectorComplete}
           />
@@ -1867,21 +1929,6 @@ export default function VideoPlayer({
                 </div>
               )}
 
-              {onManualResync && (
-                <button
-                  type="button"
-                  className="player-track-pill player-resync-pill"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onManualResync();
-                  }}
-                  title={partnerPresent ? 'Resync playback with your partner' : 'Resync with partner'}
-                >
-                  <RotateCw size={13} color="#FFE8A3" className={isResyncing ? 'spin' : ''} />
-                  <span>{isResyncing ? 'Syncing...' : 'Resync'}</span>
-                </button>
-              )}
-
               <button
                 type="button"
                 className={`player-track-pill player-chat-toggle-btn ${!showFullscreenChatIcon ? 'is-hidden' : ''}`}
@@ -1889,8 +1936,8 @@ export default function VideoPlayer({
                   e.stopPropagation();
                   setShowFullscreenChatIcon((prev) => !prev);
                 }}
-                title={showFullscreenChatIcon ? 'Hide floating chat icon in fullscreen' : 'Show floating chat icon in fullscreen'}
-                aria-label={showFullscreenChatIcon ? 'Hide floating chat icon in fullscreen' : 'Show floating chat icon in fullscreen'}
+                title={showFullscreenChatIcon ? 'Dim floating chat icon in fullscreen' : 'Show floating chat icon at full brightness in fullscreen'}
+                aria-label={showFullscreenChatIcon ? 'Dim floating chat icon in fullscreen' : 'Show floating chat icon at full brightness in fullscreen'}
               >
                 {showFullscreenChatIcon ? <MessageSquareOff size={13} color="#FF7A6B" /> : <MessageSquare size={13} color="#FFE8A3" />}
                 <span>{showFullscreenChatIcon ? 'Hide Chat Icon' : 'Show Chat Icon'}</span>
@@ -2259,8 +2306,8 @@ export default function VideoPlayer({
               </div>
 
               <div className="controls-right">
-                {/* Quick Resync Button (always easy to find in fullscreen and windowed mode) */}
-                {onManualResync && (
+                {/* Quick Resync Button (shown in fullscreen only; windowed mode uses SyncStatusBar) */}
+                {isFullscreen && onManualResync && (
                   <button
                     type="button"
                     className={`ctrl-resync-pill ${isResyncing ? 'is-syncing' : ''}`}
@@ -2360,16 +2407,6 @@ export default function VideoPlayer({
                     />
                   )}
                 </div>
-
-                {/* Ambient glow toggle */}
-                <button
-                  type="button"
-                  className={`ctrl-btn ${ambientGlow ? 'active' : ''}`}
-                  onClick={() => setAmbientGlow(!ambientGlow)}
-                  title="Ambient Backlight Glow"
-                >
-                  <Sun size={17} />
-                </button>
 
                 {/* Fullscreen (F) */}
                 <button

@@ -129,6 +129,9 @@ function getOrCreateRoom(roomId) {
         lastActionBy: null,
       },
       mode: 'co-op',
+      hostUsername: null,
+      movieName: null,
+      cleanupTimer: null,
       messages: [],
     });
   }
@@ -154,7 +157,7 @@ function getSanitizedUsers(room) {
 io.on('connection', (socket) => {
   let currentRoomId = null;
 
-  socket.on('join_room', ({ roomId, username, mode }, callback) => {
+  socket.on('join_room', ({ roomId, username, mode, movieName }, callback) => {
     if (!roomId) {
       if (callback) callback({ error: 'Room ID is required' });
       return;
@@ -164,6 +167,12 @@ io.on('connection', (socket) => {
     const cleanUsername = (username || `User_${socket.id.substring(0, 4)}`).trim();
 
     const room = getOrCreateRoom(cleanRoomId);
+
+    // Cancel pending empty-room cleanup timer if someone rejoins
+    if (room.cleanupTimer) {
+      clearTimeout(room.cleanupTimer);
+      room.cleanupTimer = null;
+    }
 
     // Enforce max 5 participants per room
     if (!room.users.has(socket.id) && room.users.size >= 5) {
@@ -191,10 +200,19 @@ io.on('connection', (socket) => {
     currentRoomId = cleanRoomId;
     socket.join(cleanRoomId);
 
-    const isFirstUser = room.users.size === 0;
+    const normalizedUsername = cleanUsername.toLowerCase();
+    const isInitialCreator = !room.hostUsername;
+    const isOriginalHost = room.hostUsername === normalizedUsername;
 
-    if (isFirstUser && (mode === 'host-only' || mode === 'co-op')) {
-      room.mode = mode;
+    if (isInitialCreator) {
+      room.hostUsername = normalizedUsername;
+      if (mode === 'host-only' || mode === 'co-op') {
+        room.mode = mode;
+      }
+      if (typeof movieName === 'string') {
+        const cleanMovieName = movieName.trim().substring(0, 120);
+        room.movieName = cleanMovieName || null;
+      }
     }
 
     // Randomly assign one of the 5 avatars, preferring unused in room
@@ -216,14 +234,21 @@ io.on('connection', (socket) => {
       username: cleanUsername,
       avatar: avatarUrl,
       avatarNumber: chosenNumber,
-      isHost: isFirstUser,
+      isHost: isInitialCreator || isOriginalHost,
       fileInfo: null,
       joinedAt: Date.now(),
     };
 
+    // If the remembered original host returns, reclaim host role from any temporary host
+    if (isOriginalHost) {
+      for (const u of room.users.values()) {
+        if (u.id !== socket.id) u.isHost = false;
+      }
+    }
+
     room.users.set(socket.id, userObj);
 
-    // If host has left earlier and room now has users, designate new host
+    // If no active host is currently in the room, temporarily designate this user
     let hasHost = false;
     for (const u of room.users.values()) {
       if (u.isHost) {
@@ -241,6 +266,8 @@ io.on('connection', (socket) => {
       users: getSanitizedUsers(room),
       playback: room.playback,
       mode: room.mode,
+      movieName: room.movieName || null,
+      hostUsername: room.hostUsername || null,
       messages: room.messages,
     };
 
@@ -430,12 +457,35 @@ io.on('connection', (socket) => {
   });
 
   // Chat message
-  socket.on('chat_message', ({ roomId, text, timecode }) => {
+  socket.on('chat_message', ({ roomId, text, timecode, rating }) => {
     const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();
-    if (!cleanRoomId || !rooms.has(cleanRoomId) || !text || !text.trim()) return;
+    if (!cleanRoomId || !rooms.has(cleanRoomId)) return;
+
+    let normalizedRating = null;
+    if (rating && typeof rating === 'object') {
+      const rawScore = Number(rating.score);
+      if (Number.isFinite(rawScore) && rawScore >= 0.5 && rawScore <= 5) {
+        const snappedScore = Math.max(0.5, Math.min(5, Math.round(rawScore * 2) / 2));
+        const rawTitle = typeof rating.movieTitle === 'string' ? rating.movieTitle.trim() : '';
+        normalizedRating = {
+          score: snappedScore,
+          movieTitle: (rawTitle || 'Movie').substring(0, 120),
+          hasComment: typeof text === 'string' && text.trim().length > 0,
+        };
+      }
+    }
+
+    const trimmedText = typeof text === 'string' ? text.trim().substring(0, 1000) : '';
+    if (!trimmedText && !normalizedRating) return;
 
     const room = rooms.get(cleanRoomId);
     const user = room.users.get(socket.id);
+
+    const messageText = trimmedText || (
+      normalizedRating
+        ? `Rated "${normalizedRating.movieTitle}" ${normalizedRating.score.toFixed(1)}/5`
+        : ''
+    );
 
     const message = {
       id: `${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
@@ -443,8 +493,9 @@ io.on('connection', (socket) => {
       senderId: socket.id,
       senderAvatar: user ? user.avatar : null,
       isHost: user ? user.isHost : false,
-      text: text.trim().substring(0, 1000),
+      text: messageText,
       timecode: Number(timecode) >= 0 ? Number(timecode) : null,
+      rating: normalizedRating,
       timestamp: Date.now(),
     };
 
@@ -586,6 +637,23 @@ io.on('connection', (socket) => {
     });
   });
 
+  // Host updates or clears the room movie title at any time
+  socket.on('set_movie_name', ({ roomId, movieName }) => {
+    const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();
+    if (!cleanRoomId || !rooms.has(cleanRoomId)) return;
+
+    const room = rooms.get(cleanRoomId);
+    const user = room.users.get(socket.id);
+    if (!user || !user.isHost) return;
+
+    const cleanMovieName = typeof movieName === 'string' ? movieName.trim().substring(0, 120) : '';
+    room.movieName = cleanMovieName || null;
+    io.to(cleanRoomId).emit('movie_name_updated', {
+      movieName: room.movieName,
+      changedBy: user.username,
+    });
+  });
+
   // Toggle Control Mode (co-op vs host-only)
   socket.on('set_control_mode', ({ roomId, mode }) => {
     const cleanRoomId = (roomId || currentRoomId)?.trim().toLowerCase();
@@ -617,12 +685,14 @@ io.on('connection', (socket) => {
       room.users.delete(socket.id);
 
       if (room.users.size === 0) {
-        // Schedule cleanup after 15 minutes if empty
-        setTimeout(() => {
-          if (rooms.has(currentRoomId) && rooms.get(currentRoomId).users.size === 0) {
+        // Keep room alive (including remembered host & movie title) for 30 minutes
+        if (room.cleanupTimer) clearTimeout(room.cleanupTimer);
+        room.cleanupTimer = setTimeout(() => {
+          const r = rooms.get(currentRoomId);
+          if (r && r.users.size === 0) {
             rooms.delete(currentRoomId);
           }
-        }, 15 * 60 * 1000);
+        }, 30 * 60 * 1000);
       } else {
         // If departing user was host, assign next user as host
         if (departingUser && departingUser.isHost) {

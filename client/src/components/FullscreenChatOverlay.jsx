@@ -1,13 +1,13 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { MessageSquare, Send, Clock, X, Sparkles, ChevronDown } from 'lucide-react';
 import { REACTIONS } from '../utils/reactions';
-
-function formatTimecode(seconds) {
-  if (!isFinite(seconds) || seconds === null || seconds < 0) return null;
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-}
+import {
+  TIMECODE_REGEX,
+  HAS_TIMECODE_REGEX,
+  formatTimecode,
+  parseTimecodeToSeconds,
+} from '../utils/timecode';
+import { StarRow } from './MovieRatingPopup';
 
 export default function FullscreenChatOverlay({
   isFullscreen,
@@ -290,20 +290,20 @@ export default function FullscreenChatOverlay({
     }
   };
 
-  // Render clickable timecodes inside message text
+  // Render clickable @H:MM:SS, @MM:SS, and legacy @MMM:SS timecodes inside message text
   const renderMessageContent = (text) => {
-    const timecodeRegex = /@(\d{1,2}:\d{2})/g;
+    const safeText = typeof text === 'string' ? text : '';
+    const timecodeRegex = new RegExp(TIMECODE_REGEX.source, 'g');
     const parts = [];
     let lastIdx = 0;
     let match;
 
-    while ((match = timecodeRegex.exec(text)) !== null) {
+    while ((match = timecodeRegex.exec(safeText)) !== null) {
       if (match.index > lastIdx) {
-        parts.push(text.substring(lastIdx, match.index));
+        parts.push(safeText.substring(lastIdx, match.index));
       }
       const timeStr = match[1];
-      const [m, s] = timeStr.split(':').map(Number);
-      const targetSeconds = m * 60 + s;
+      const targetSeconds = parseTimecodeToSeconds(timeStr);
 
       parts.push(
         <button
@@ -321,11 +321,11 @@ export default function FullscreenChatOverlay({
       lastIdx = timecodeRegex.lastIndex;
     }
 
-    if (lastIdx < text.length) {
-      parts.push(text.substring(lastIdx));
+    if (lastIdx < safeText.length) {
+      parts.push(safeText.substring(lastIdx));
     }
 
-    return parts.length > 0 ? parts : text;
+    return parts.length > 0 ? parts : safeText;
   };
 
   // Only render inside fullscreen mode
@@ -372,11 +372,31 @@ export default function FullscreenChatOverlay({
           </div>
 
           <div className="fs-toast-body">
-            <p className="fs-toast-text">{activeToast.text}</p>
-            {activeToast.timecode !== null && activeToast.timecode !== undefined && !activeToast.text.includes('@') && (
-              <span className="message-timecode-tag fs-timecode-pill">
-                <Clock size={10} /> {formatTimecode(activeToast.timecode)}
-              </span>
+            {activeToast.rating ? (
+              <div className="chat-rating-card fs-toast-rating">
+                <div className="chat-rating-header">
+                  <span className="chat-rating-badge">RATING</span>
+                  <span className="chat-rating-movie" title={activeToast.rating.movieTitle}>
+                    {activeToast.rating.movieTitle}
+                  </span>
+                </div>
+                <div className="chat-rating-stars-line">
+                  <StarRow score={activeToast.rating.score} size={13} />
+                  <span className="chat-rating-score">{Number(activeToast.rating.score).toFixed(1)}/5</span>
+                </div>
+                {activeToast.rating.hasComment && activeToast.text && (
+                  <p className="fs-toast-text">{activeToast.text}</p>
+                )}
+              </div>
+            ) : (
+              <>
+                <p className="fs-toast-text">{activeToast.text}</p>
+                {activeToast.timecode !== null && activeToast.timecode !== undefined && !HAS_TIMECODE_REGEX.test(activeToast.text || '') && (
+                  <span className="message-timecode-tag fs-timecode-pill">
+                    <Clock size={10} /> {formatTimecode(activeToast.timecode)}
+                  </span>
+                )}
+              </>
             )}
           </div>
 
@@ -440,17 +460,39 @@ export default function FullscreenChatOverlay({
                       </span>
                     </div>
                     <div className="message-bubble">
-                      {renderMessageContent(msg.text)}
-                      {msg.timecode !== null && msg.timecode !== undefined && !msg.text.includes('@') && (
-                        <div style={{ marginTop: '4px' }}>
-                          <span
-                            className="message-timecode-tag"
-                            onClick={() => onSeekToTime && onSeekToTime(msg.timecode)}
-                            title="Jump to timecode"
-                          >
-                            <Clock size={11} /> {formatTimecode(msg.timecode)}
-                          </span>
+                      {msg.rating ? (
+                        <div className="chat-rating-card">
+                          <div className="chat-rating-header">
+                            <span className="chat-rating-badge">RATING</span>
+                            <span className="chat-rating-movie" title={msg.rating.movieTitle}>
+                              {msg.rating.movieTitle}
+                            </span>
+                          </div>
+                          <div className="chat-rating-stars-line">
+                            <StarRow score={msg.rating.score} size={15} />
+                            <span className="chat-rating-score">{Number(msg.rating.score).toFixed(1)}/5</span>
+                          </div>
+                          {msg.rating.hasComment && msg.text && (
+                            <div className="chat-rating-comment">
+                              {renderMessageContent(msg.text)}
+                            </div>
+                          )}
                         </div>
+                      ) : (
+                        <>
+                          {renderMessageContent(msg.text)}
+                          {msg.timecode !== null && msg.timecode !== undefined && !HAS_TIMECODE_REGEX.test(msg.text || '') && (
+                            <div style={{ marginTop: '4px' }}>
+                              <span
+                                className="message-timecode-tag"
+                                onClick={() => onSeekToTime && onSeekToTime(msg.timecode)}
+                                title="Jump to timecode"
+                              >
+                                <Clock size={11} /> {formatTimecode(msg.timecode)}
+                              </span>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
@@ -482,7 +524,7 @@ export default function FullscreenChatOverlay({
               type="button"
               onClick={handleInsertCurrentTimecode}
               className="ctrl-btn fs-timecode-btn"
-              title={`Insert current timecode (@${formatTimecode(currentVideoTime)})`}
+              title={`Insert current timecode (@${formatTimecode(currentVideoTime) || '00:00'})`}
             >
               <Clock size={13} />
             </button>
@@ -513,24 +555,22 @@ export default function FullscreenChatOverlay({
         </div>
       )}
 
-      {/* Floating Chat Logo Button */}
-      {showChatButton && (
-        <button
-          ref={chatBtnRef}
-          type="button"
-          className={`fullscreen-chat-btn ${isOpen ? 'active' : ''}`}
-          onClick={toggleChat}
-          title={isOpen ? "Close Party Chat (Shift / Esc)" : "Open Party Chat (Shift)"}
-          aria-label="Toggle Party Chat"
-        >
-          {isOpen ? <X size={22} /> : <MessageSquare size={22} />}
-          {!isOpen && unreadCount > 0 && (
-            <span className="fs-chat-unread-badge">
-              {unreadCount > 9 ? '9+' : unreadCount}
-            </span>
-          )}
-        </button>
-      )}
+      {/* Floating Chat Logo Button (dims to low opacity instead of disappearing so it can always be found) */}
+      <button
+        ref={chatBtnRef}
+        type="button"
+        className={`fullscreen-chat-btn ${isOpen ? 'active' : ''} ${!showChatButton && !isOpen ? 'is-dimmed' : ''}`}
+        onClick={toggleChat}
+        title={isOpen ? "Close Party Chat (Shift / Esc)" : "Open Party Chat (Shift)"}
+        aria-label="Toggle Party Chat"
+      >
+        {isOpen ? <X size={22} /> : <MessageSquare size={22} />}
+        {!isOpen && unreadCount > 0 && (
+          <span className="fs-chat-unread-badge">
+            {unreadCount > 9 ? '9+' : unreadCount}
+          </span>
+        )}
+      </button>
     </div>
   );
 }

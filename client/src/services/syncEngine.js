@@ -58,6 +58,7 @@ class SyncEngine {
       onReaction: () => {},
       onPartnerFileInfo: () => {},
       onControlModeChanged: () => {},
+      onMovieNameUpdated: () => {},
       onActionRejected: () => {},
       onVoiceStart: () => {},
       onVoiceEnd: () => {},
@@ -126,8 +127,8 @@ class SyncEngine {
 
       // Rejoin the room & rebuild voice peers seamlessly after a transient network blip
       if (isReconnect && this._lastJoinMeta && this.roomId) {
-        const { username, mode } = this._lastJoinMeta;
-        this.socket.emit('join_room', { roomId: this.roomId, username, mode }, (res) => {
+        const { username, mode, movieName } = this._lastJoinMeta;
+        this.socket.emit('join_room', { roomId: this.roomId, username, mode, movieName: movieName || undefined }, (res) => {
           if (res && !res.error) {
             this.currentUser = res.currentUser;
             this.callbacks.onPresenceUpdate(res.users, res.count ?? res.users?.length ?? 1);
@@ -268,6 +269,10 @@ class SyncEngine {
       this.callbacks.onControlModeChanged(data);
     });
 
+    this.socket.on('movie_name_updated', (data) => {
+      this.callbacks.onMovieNameUpdated(data);
+    });
+
     this.socket.on('action_rejected', (data) => {
       this.callbacks.onActionRejected(data);
     });
@@ -381,13 +386,14 @@ class SyncEngine {
     this.callbacks = { ...this.callbacks, ...cbs };
   }
 
-  joinRoom(roomId, username, mode = null) {
+  joinRoom(roomId, username, mode = null, movieName = null) {
     return new Promise((resolve, reject) => {
       if (!this.socket) this.init();
 
       this.roomId = roomId.trim().toLowerCase();
-      this._lastJoinMeta = { username, mode };
-      this.socket.emit('join_room', { roomId: this.roomId, username, mode }, (response) => {
+      const cleanMovieName = typeof movieName === 'string' && movieName.trim() ? movieName.trim() : null;
+      this._lastJoinMeta = { username, mode, movieName: cleanMovieName };
+      this.socket.emit('join_room', { roomId: this.roomId, username, mode, movieName: cleanMovieName || undefined }, (response) => {
         if (response && response.error) {
           reject(new Error(response.error));
         } else {
@@ -436,12 +442,14 @@ class SyncEngine {
     }
   }
 
-  sendChatMessage(text, timecode = null) {
-    if (!this.socket || !this.roomId || !text.trim()) return;
+  sendChatMessage(text, timecode = null, rating = null) {
+    const safeText = typeof text === 'string' ? text : '';
+    if (!this.socket || !this.roomId || (!safeText.trim() && !rating)) return;
     this.socket.emit('chat_message', {
       roomId: this.roomId,
-      text,
+      text: safeText,
       timecode,
+      rating: rating || undefined,
     });
   }
 
@@ -480,6 +488,11 @@ class SyncEngine {
   setControlMode(mode) {
     if (!this.socket || !this.roomId) return;
     this.socket.emit('set_control_mode', { roomId: this.roomId, mode });
+  }
+
+  setMovieName(movieName) {
+    if (!this.socket || !this.roomId) return;
+    this.socket.emit('set_movie_name', { roomId: this.roomId, movieName });
   }
 
   // Guard to prevent local DOM video events from triggering remote emit loops

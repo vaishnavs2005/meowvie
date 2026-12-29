@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Check, Users, Shield, Radio, Copy, Upload, Mic, MicOff, HelpCircle, ChevronDown, Sun, Moon } from 'lucide-react';
+import { Check, Users, Shield, Radio, Copy, Upload, Mic, MicOff, HelpCircle, ChevronDown, Sun, Moon, Film, Pencil, X } from 'lucide-react';
 import logoImg from '../assets/logo.png';
 import titleImg from '../assets/title.png';
 
 export default function Header({
   roomId,
+  movieName = '',
+  onUpdateMovieName,
   users = [],
   currentUser,
   usersCount = 1,
@@ -31,8 +33,38 @@ export default function Header({
   const [copied, setCopied] = useState(false);
   const [isVoiceMenuOpen, setIsVoiceMenuOpen] = useState(false);
   const [isModeMenuOpen, setIsModeMenuOpen] = useState(false);
+  const [isEditingMovie, setIsEditingMovie] = useState(false);
+  const [movieDraft, setMovieDraft] = useState(movieName || '');
   const voiceMenuRef = useRef(null);
   const modeMenuRef = useRef(null);
+  const movieInputRef = useRef(null);
+
+  useEffect(() => {
+    if (!isEditingMovie) {
+      setMovieDraft(movieName || '');
+    }
+  }, [movieName, isEditingMovie]);
+
+  useEffect(() => {
+    if (isEditingMovie) {
+      setTimeout(() => movieInputRef.current?.focus(), 20);
+    }
+  }, [isEditingMovie]);
+
+  useEffect(() => {
+    if (!isHost && isEditingMovie) {
+      setIsEditingMovie(false);
+    }
+  }, [isHost, isEditingMovie]);
+
+  const handleSaveMovieName = (e) => {
+    e?.preventDefault();
+    const trimmed = movieDraft.trim();
+    if (onUpdateMovieName) {
+      onUpdateMovieName(trimmed);
+    }
+    setIsEditingMovie(false);
+  };
 
   useEffect(() => {
     if (!isVoiceMenuOpen && !isModeMenuOpen) return;
@@ -126,6 +158,78 @@ export default function Header({
             {isConnected ? `${usersCount}/5 ${usersCount === 1 ? 'Viewer' : 'Viewers'}` : 'Offline'}
           </span>
         </div>
+
+        {/* Room Movie Title (visible to everyone if set; editable anytime by Host) */}
+        {roomId && isHost && isEditingMovie ? (
+          <form className="header-movie-edit-form" onSubmit={handleSaveMovieName}>
+            <Film size={13} className="header-movie-icon" />
+            <input
+              ref={movieInputRef}
+              type="text"
+              className="header-movie-input"
+              value={movieDraft}
+              onChange={(e) => setMovieDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setMovieDraft(movieName || '');
+                  setIsEditingMovie(false);
+                }
+              }}
+              placeholder="Movie name..."
+              maxLength={120}
+              aria-label="Edit room movie name"
+            />
+            <button type="submit" className="header-movie-action save" title="Save movie name" aria-label="Save movie name">
+              <Check size={12} />
+            </button>
+            <button
+              type="button"
+              className="header-movie-action cancel"
+              onClick={() => {
+                setMovieDraft(movieName || '');
+                setIsEditingMovie(false);
+              }}
+              title="Cancel"
+              aria-label="Cancel editing movie name"
+            >
+              <X size={12} />
+            </button>
+          </form>
+        ) : roomId && movieName ? (
+          isHost ? (
+            <button
+              type="button"
+              className="header-movie-pill editable"
+              onClick={() => {
+                setMovieDraft(movieName);
+                setIsEditingMovie(true);
+              }}
+              title={`${movieName} — Click to edit movie name`}
+            >
+              <Film size={13} className="header-movie-icon" />
+              <span className="header-movie-text">{movieName}</span>
+              <Pencil size={11} className="header-movie-edit-icon" />
+            </button>
+          ) : (
+            <div className="header-movie-pill" title={movieName}>
+              <Film size={13} className="header-movie-icon" />
+              <span className="header-movie-text">{movieName}</span>
+            </div>
+          )
+        ) : roomId && isHost ? (
+          <button
+            type="button"
+            className="header-movie-pill is-empty"
+            onClick={() => {
+              setMovieDraft('');
+              setIsEditingMovie(true);
+            }}
+            title="Set movie name for this room"
+          >
+            <Film size={12} className="header-movie-icon" />
+            <span>Set Movie</span>
+          </button>
+        ) : null}
       </div>
 
       {/* ── RIGHT: Actions + Voice + Mode + User ────────────────── */}

@@ -1,13 +1,13 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { MessageSquare, Send, Clock, ChevronRight, Sparkles } from 'lucide-react';
 import { REACTIONS } from '../utils/reactions';
-
-function formatTimecode(seconds) {
-  if (!isFinite(seconds) || seconds === null || seconds < 0) return null;
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-}
+import {
+  TIMECODE_REGEX,
+  HAS_TIMECODE_REGEX,
+  formatTimecode,
+  parseTimecodeToSeconds,
+} from '../utils/timecode';
+import MovieRatingPopup, { StarRow } from './MovieRatingPopup';
 
 export default function ChatPanel({
   messages = [],
@@ -16,11 +16,21 @@ export default function ChatPanel({
   onSendMessage,
   onSendReaction,
   onSeekToTime,
+  showDeferredRating = false,
+  ratingMovieTitle = 'this movie',
+  onSubmitRating,
   isCollapsed,
   onToggleCollapse,
 }) {
   const [inputText, setInputText] = useState('');
+  const [isInlineRatingOpen, setIsInlineRatingOpen] = useState(false);
   const messagesEndRef = useRef(null);
+
+  useEffect(() => {
+    if (!showDeferredRating) {
+      setIsInlineRatingOpen(false);
+    }
+  }, [showDeferredRating]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -46,20 +56,20 @@ export default function ChatPanel({
     }
   };
 
-  // Helper to parse @MM:SS timecodes inside message text into clickable buttons
+  // Helper to parse @H:MM:SS, @MM:SS, and legacy @MMM:SS timecodes into clickable buttons
   const renderMessageContent = (text) => {
-    const timecodeRegex = /@(\d{1,2}:\d{2})/g;
+    const safeText = typeof text === 'string' ? text : '';
+    const timecodeRegex = new RegExp(TIMECODE_REGEX.source, 'g');
     const parts = [];
     let lastIdx = 0;
     let match;
 
-    while ((match = timecodeRegex.exec(text)) !== null) {
+    while ((match = timecodeRegex.exec(safeText)) !== null) {
       if (match.index > lastIdx) {
-        parts.push(text.substring(lastIdx, match.index));
+        parts.push(safeText.substring(lastIdx, match.index));
       }
       const timeStr = match[1];
-      const [m, s] = timeStr.split(':').map(Number);
-      const targetSeconds = m * 60 + s;
+      const targetSeconds = parseTimecodeToSeconds(timeStr);
 
       parts.push(
         <button
@@ -77,11 +87,11 @@ export default function ChatPanel({
       lastIdx = timecodeRegex.lastIndex;
     }
 
-    if (lastIdx < text.length) {
-      parts.push(text.substring(lastIdx));
+    if (lastIdx < safeText.length) {
+      parts.push(safeText.substring(lastIdx));
     }
 
-    return parts.length > 0 ? parts : text;
+    return parts.length > 0 ? parts : safeText;
   };
 
   if (isCollapsed) {
@@ -130,17 +140,39 @@ export default function ChatPanel({
                   </span>
                 </div>
                 <div className="message-bubble">
-                  {renderMessageContent(msg.text)}
-                  {msg.timecode !== null && msg.timecode !== undefined && !msg.text.includes('@') && (
-                    <div style={{ marginTop: '4px' }}>
-                      <span
-                        className="message-timecode-tag"
-                        onClick={() => onSeekToTime && onSeekToTime(msg.timecode)}
-                        title="Jump to timecode"
-                      >
-                        <Clock size={11} /> {formatTimecode(msg.timecode)}
-                      </span>
+                  {msg.rating ? (
+                    <div className="chat-rating-card">
+                      <div className="chat-rating-header">
+                        <span className="chat-rating-badge">RATING</span>
+                        <span className="chat-rating-movie" title={msg.rating.movieTitle}>
+                          {msg.rating.movieTitle}
+                        </span>
+                      </div>
+                      <div className="chat-rating-stars-line">
+                        <StarRow score={msg.rating.score} size={15} />
+                        <span className="chat-rating-score">{Number(msg.rating.score).toFixed(1)}/5</span>
+                      </div>
+                      {msg.rating.hasComment && msg.text && (
+                        <div className="chat-rating-comment">
+                          {renderMessageContent(msg.text)}
+                        </div>
+                      )}
                     </div>
+                  ) : (
+                    <>
+                      {renderMessageContent(msg.text)}
+                      {msg.timecode !== null && msg.timecode !== undefined && !HAS_TIMECODE_REGEX.test(msg.text || '') && (
+                        <div style={{ marginTop: '4px' }}>
+                          <span
+                            className="message-timecode-tag"
+                            onClick={() => onSeekToTime && onSeekToTime(msg.timecode)}
+                            title="Jump to timecode"
+                          >
+                            <Clock size={11} /> {formatTimecode(msg.timecode)}
+                          </span>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
@@ -149,6 +181,44 @@ export default function ChatPanel({
         )}
         <div ref={messagesEndRef} />
       </div>
+
+      {/* Deferred Movie Rating Strip (shown only in sidebar chat after dismissing the player prompt) */}
+      {showDeferredRating && !isInlineRatingOpen && (
+        <button
+          type="button"
+          className="chat-rate-prompt-bar"
+          onClick={() => setIsInlineRatingOpen(true)}
+          aria-label="Rate the movie"
+        >
+          <span className="chat-rate-prompt-left">
+            <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M12 2.4l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.3l-5.84 3.06 1.11-6.5-4.72-4.6 6.53-.95L12 2.4z"
+                fill="#E7A227"
+                stroke="#1A1A1A"
+                strokeWidth="1.8"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span>Rate the movie</span>
+          </span>
+          <span className="chat-rate-prompt-action">Tap to rate →</span>
+        </button>
+      )}
+
+      {showDeferredRating && isInlineRatingOpen && (
+        <div className="chat-rate-inline-wrap">
+          <MovieRatingPopup
+            inline
+            movieTitle={ratingMovieTitle}
+            onSend={(payload) => {
+              setIsInlineRatingOpen(false);
+              if (onSubmitRating) onSubmitRating(payload);
+            }}
+            onDismiss={() => setIsInlineRatingOpen(false)}
+          />
+        </div>
+      )}
 
       {/* Quick Reaction Bar */}
       <div className="chat-reaction-bar">
@@ -171,7 +241,7 @@ export default function ChatPanel({
           type="button"
           onClick={handleInsertCurrentTimecode}
           className="ctrl-btn"
-          title={`Insert current timecode (@${formatTimecode(currentVideoTime)})`}
+          title={`Insert current timecode (@${formatTimecode(currentVideoTime) || '00:00'})`}
           style={{ width: '32px', height: '32px' }}
         >
           <Clock size={15} />

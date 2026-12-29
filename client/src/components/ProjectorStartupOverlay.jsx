@@ -189,7 +189,7 @@ class VintageProjectorAudio {
   }
 }
 
-export default function ProjectorStartupOverlay({ movieTitle, duration = 0, onComplete }) {
+export default function ProjectorStartupOverlay({ movieTitle, isCustomTitle = false, duration = 0, onComplete }) {
   // Directly start in 'projecting' phase so the ray of light and countdown are visible at once
   const [phase, setPhase] = useState('projecting');
   const [countdownNum, setCountdownNum] = useState(3);
@@ -260,7 +260,7 @@ export default function ProjectorStartupOverlay({ movieTitle, duration = 0, onCo
   }, [handleFinish]);
 
   const cleanTitle = typeof movieTitle === 'string' && movieTitle.trim()
-    ? movieTitle.replace(/\.[^/.]+$/, '').replace(/[_.-]+/g, ' ')
+    ? (isCustomTitle ? movieTitle.trim() : movieTitle.replace(/\.[^/.]+$/, '').replace(/[_.-]+/g, ' '))
     : 'FEATURE PRESENTATION';
 
   const formattedLength = formatMovieLength(duration);

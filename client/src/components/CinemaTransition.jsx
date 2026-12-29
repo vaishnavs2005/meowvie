@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
-import { Film, Sparkles, Star, Ticket } from 'lucide-react';
+import { Film, Ticket } from 'lucide-react';
 import logoMini from '/logo_mini.png';
 
 // 1. Clapperboard Snap & Stamp Sound (At 0ms when VIP ticket stamps down)
@@ -82,6 +82,7 @@ export default function CinemaTransition({
   roomId,
   username,
   isHost,
+  movieName = '',
   onComplete,
 }) {
   // Phase: 'holding' (stays on screen until user clicks) -> 'parting' (~850ms) -> 'done'
@@ -119,6 +120,7 @@ export default function CinemaTransition({
   }, [handleEnter]);
 
   const isParting = phase === 'parting' || phase === 'done';
+  const cleanMovieName = typeof movieName === 'string' ? movieName.trim() : '';
 
   return (
     <div
@@ -205,12 +207,20 @@ export default function CinemaTransition({
                 </div>
               </div>
 
+              {cleanMovieName && (
+                <div className="ticket-movie-banner">
+                  <span className="ticket-label">NOW SHOWING</span>
+                  <span className="ticket-movie-name" title={cleanMovieName}>
+                    <Film size={13} className="ticket-movie-icon" />
+                    <span className="ticket-movie-text">{cleanMovieName}</span>
+                  </span>
+                </div>
+              )}
+
               {/* Rubber Stamp Badge */}
               <div className="ticket-rubber-stamp">
                 <div className="stamp-inner">
-                  <Sparkles size={14} className="stamp-sparkle" />
                   <span>VERIFIED</span>
-                  <Star size={10} className="stamp-star" />
                 </div>
               </div>
             </div>
@@ -223,14 +233,6 @@ export default function CinemaTransition({
               </div>
               <span className="ticket-slogan">ENJOY THE SHOW</span>
             </div>
-          </div>
-
-          {/* Decorative Particle Sparks around the ticket */}
-          <div className="ticket-sparks">
-            <span className="spark spark-1">✦</span>
-            <span className="spark spark-2">★</span>
-            <span className="spark spark-3">✨</span>
-            <span className="spark spark-4">✦</span>
           </div>
         </div>
 

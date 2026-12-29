@@ -35,6 +35,7 @@ export default function RoomModal({
     }
   });
   const [roomCode, setRoomCode] = useState(initialRoomId || '');
+  const [movieName, setMovieName] = useState('');
   const [roomMode, setRoomMode] = useState('co-op');
   const [error, setError] = useState('');
 
@@ -67,7 +68,12 @@ export default function RoomModal({
     localStorage.setItem('cine_username', cleanName);
     setIsSubmitting(true);
     try {
-      await onJoinRoom(targetRoom, cleanName, activeTab === 'create' ? roomMode : null);
+      await onJoinRoom(
+        targetRoom,
+        cleanName,
+        activeTab === 'create' ? roomMode : null,
+        activeTab === 'create' ? (movieName.trim() || null) : null
+      );
     } catch (err) {
       setError(err.message || 'Failed to join room');
       setIsSubmitting(false);
@@ -181,10 +187,25 @@ export default function RoomModal({
 
             <div className="modal-tab-content-slot">
               {activeTab === 'create' && (
-                <div className="form-group">
-                  <label className="form-label" style={{ marginBottom: '4px' }}>
-                    Playback Control Mode
-                  </label>
+                <>
+                  <div className="form-group">
+                    <label className="form-label" htmlFor="room-movie-name">
+                      Movie Name <span style={{ fontWeight: 600, opacity: 0.65 }}>(Optional)</span>
+                    </label>
+                    <input
+                      id="room-movie-name"
+                      type="text"
+                      className="form-input"
+                      value={movieName}
+                      onChange={(e) => setMovieName(e.target.value)}
+                      placeholder="e.g. Interstellar"
+                      maxLength={120}
+                    />
+                  </div>
+                  <div className="form-group" style={{ marginTop: '10px' }}>
+                    <label className="form-label" style={{ marginBottom: '4px' }}>
+                      Playback Control Mode
+                    </label>
                   <div className="modal-mode-selector">
                     <button
                       type="button"
@@ -214,6 +235,7 @@ export default function RoomModal({
                     </button>
                   </div>
                 </div>
+                </>
               )}
 
               {activeTab === 'join' && (

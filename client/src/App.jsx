@@ -7,6 +7,7 @@ import SyncStatusBar from './components/SyncStatusBar';
 import RoomModal from './components/RoomModal';
 import FileMismatchModal from './components/FileMismatchModal';
 import InfoModal from './components/InfoModal';
+import BrowserWarningModal, { isGoogleChrome } from './components/BrowserWarningModal';
 import AppPreloader from './components/AppPreloader';
 import CinemaTransition from './components/CinemaTransition';
 import { syncEngine } from './services/syncEngine';
@@ -169,6 +170,9 @@ export default function App() {
   const [users, setUsers] = useState([]);
   const [isConnected, setIsConnected] = useState(false);
   const [controlMode, setControlMode] = useState('co-op');
+  const [roomMovieName, setRoomMovieName] = useState('');
+  const [ratingStatus, setRatingStatus] = useState('hidden'); // 'hidden' | 'popup' | 'deferred' | 'submitted'
+  const [ratingMovieTitle, setRatingMovieTitle] = useState('');
 
   // Retro Cinema Transition State
   const [transitionData, setTransitionData] = useState(null);
@@ -188,6 +192,12 @@ export default function App() {
 
   const [isChatCollapsed, setIsChatCollapsed] = useState(false);
   const [isInfoModalOpen, setIsInfoModalOpen] = useState(false);
+  const [showBrowserWarning, setShowBrowserWarning] = useState(() => {
+    try {
+      if (sessionStorage.getItem('meowvie-browser-warn-dismissed') === '1') return false;
+    } catch (_) {}
+    return !isGoogleChrome();
+  });
   const [toasts, setToasts] = useState([]);
   const [insecureContextNotice, setInsecureContextNotice] = useState(null);
 
@@ -425,6 +435,16 @@ export default function App() {
         setControlMode(data.mode);
         showToast(`Control mode switched to ${data.mode === 'host-only' ? 'Host Only' : 'Co-op'}`);
       },
+      onMovieNameUpdated: (data) => {
+        const nextName = data?.movieName || '';
+        setRoomMovieName(nextName);
+        if (nextName) {
+          setRatingMovieTitle(nextName);
+          showToast(`🎬 Movie set to: ${nextName}`);
+        } else {
+          showToast('🎬 Movie title cleared');
+        }
+      },
       onActionRejected: (data) => {
         showToast(`⚠️ ${data.reason || 'Action rejected'}`);
       },
@@ -661,16 +681,19 @@ export default function App() {
   };
 
   // Join Room Handler
-  const handleJoinRoom = async (targetRoomId, username, initialMode = null) => {
+  const handleJoinRoom = async (targetRoomId, username, initialMode = null, movieName = null) => {
     try {
       // Pre-unlock film & voice AudioContexts during the real Create/Join Room click gesture
       unlockFilmAudioContext();
       syncEngine.resumeAudio();
-      const response = await syncEngine.joinRoom(targetRoomId, username, initialMode);
+      const response = await syncEngine.joinRoom(targetRoomId, username, initialMode, movieName);
       setRoomId(response.roomId);
       setCurrentUser(response.currentUser);
       setUsers(response.users);
       setControlMode(response.mode);
+      setRoomMovieName(response.movieName || '');
+      setRatingStatus('hidden');
+      setRatingMovieTitle('');
       if (response.messages) setMessages(response.messages);
 
       // Trigger Retro Cinema Curtain Transition
@@ -678,6 +701,7 @@ export default function App() {
         roomId: response.roomId,
         username: response.currentUser?.username || username,
         isHost: !!response.currentUser?.isHost,
+        movieName: response.movieName || '',
       });
 
       // Update URL query without reload
@@ -724,9 +748,9 @@ export default function App() {
     syncEngine.sendFileMetadata(fileInfo.fileName, fileInfo.duration, fileInfo.fileSize);
   };
 
-  // Send Chat Message
-  const handleSendMessage = (text) => {
-    syncEngine.sendChatMessage(text, currentVideoTime);
+  // Send Chat Message (optionally carrying a movie rating card)
+  const handleSendMessage = (text, rating = null) => {
+    syncEngine.sendChatMessage(text, currentVideoTime, rating);
   };
 
   // Send Reaction
@@ -782,6 +806,8 @@ export default function App() {
           {/* Top Navigation Bar */}
           <Header
             roomId={roomId}
+            movieName={roomMovieName}
+            onUpdateMovieName={(name) => syncEngine.setMovieName(name)}
             users={users}
             currentUser={currentUser}
             usersCount={users.length}
@@ -841,6 +867,17 @@ export default function App() {
                 isResyncing={isResyncing}
                 partnerPresent={partnerPresent}
                 roomId={roomId}
+                roomMovieName={roomMovieName}
+                onRatingReset={() => {
+                  setRatingStatus('hidden');
+                  setRatingMovieTitle('');
+                }}
+                onRatingPrompt={(title) => {
+                  if (title) setRatingMovieTitle(title);
+                  setRatingStatus('popup');
+                }}
+                onRatingDismiss={() => setRatingStatus('deferred')}
+                onRatingSubmitted={() => setRatingStatus('submitted')}
                 toasts={toasts}
                 onDismissToast={dismissToast}
                 onFullscreenChange={setIsFullscreen}
@@ -869,6 +906,13 @@ export default function App() {
               onSendMessage={handleSendMessage}
               onSendReaction={handleSendReaction}
               onSeekToTime={handleSeekToTime}
+              showDeferredRating={ratingStatus === 'deferred'}
+              ratingMovieTitle={ratingMovieTitle || roomMovieName || myFileInfo?.fileName || 'this movie'}
+              onSubmitRating={({ score, movieTitle, comment }) => {
+                handleSendMessage(comment || '', { score, movieTitle });
+                setRatingStatus('submitted');
+                showToast(`⭐ Rated ${movieTitle} ${score.toFixed(1)}/5!`);
+              }}
               isCollapsed={isChatCollapsed}
               onToggleCollapse={() => setIsChatCollapsed(!isChatCollapsed)}
             />
@@ -890,6 +934,7 @@ export default function App() {
               roomId={transitionData.roomId}
               username={transitionData.username}
               isHost={transitionData.isHost}
+              movieName={transitionData.movieName}
               onComplete={() => {
                 setIsTransitionComplete(true);
                 setTransitionData(null);
@@ -901,6 +946,17 @@ export default function App() {
       <InfoModal
         isOpen={isInfoModalOpen}
         onClose={() => setIsInfoModalOpen(false)}
+      />
+
+      {/* Non-Chrome Browser Warning Modal */}
+      <BrowserWarningModal
+        isOpen={showBrowserWarning}
+        onEnterAnyway={() => {
+          try {
+            sessionStorage.setItem('meowvie-browser-warn-dismissed', '1');
+          } catch (_) {}
+          setShowBrowserWarning(false);
+        }}
       />
 
       {/* Render Remote Audio Streams */}
